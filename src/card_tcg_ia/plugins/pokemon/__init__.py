@@ -932,3 +932,18 @@ class PokemonTCGPlugin(TCGPlugin):
                 {"winner_id": credited_attacker_id, "loser_id": owner_id, "reason": "no_pokemon_in_play"},
             )
         return True
+
+from card_tcg_ia.plugins.pokemon.catalog import (
+    DeckValidationResult,
+    PokemonCatalogClient,
+    is_card_legal_in_format,
+    validate_pokemon_deck,
+)
+
+__all__ = [
+    "DeckValidationResult",
+    "PokemonCatalogClient",
+    "PokemonTCGPlugin",
+    "is_card_legal_in_format",
+    "validate_pokemon_deck",
+]

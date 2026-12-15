@@ -124,20 +124,28 @@ class GameEngine:
             target_player_id = defender_id
         else:
             atk_val = int(attacker_card.atk)
-            def_val = int(target_card.atk)
-            if atk_val > def_val:
-                destroyed_cards.append(_destroy_card(defender_id, target_card.card_id))
-                damage = atk_val - def_val
-                target_player_id = defender_id
-            elif atk_val < def_val:
-                destroyed_cards.append(_destroy_card(attacker_id, attacker_card.card_id))
-                damage = def_val - atk_val
-                target_player_id = attacker_id
-            else:
-                destroyed_cards.append(_destroy_card(defender_id, target_card.card_id))
-                destroyed_cards.append(_destroy_card(attacker_id, attacker_card.card_id))
+            is_defense = getattr(target_card, "position", "ATK") == "DEF"
+            target_stat = int(target_card.defense) if is_defense else int(target_card.atk)
+
+            if is_defense:
+                if atk_val > target_stat:
+                    destroyed_cards.append(_destroy_card(defender_id, target_card.card_id))
                 damage = 0
                 target_player_id = defender_id
+            else:
+                if atk_val > target_stat:
+                    destroyed_cards.append(_destroy_card(defender_id, target_card.card_id))
+                    damage = atk_val - target_stat
+                    target_player_id = defender_id
+                elif atk_val < target_stat:
+                    destroyed_cards.append(_destroy_card(attacker_id, attacker_card.card_id))
+                    damage = target_stat - atk_val
+                    target_player_id = attacker_id
+                else:
+                    destroyed_cards.append(_destroy_card(defender_id, target_card.card_id))
+                    destroyed_cards.append(_destroy_card(attacker_id, attacker_card.card_id))
+                    damage = 0
+                    target_player_id = defender_id
 
         target_player = self.state.players[target_player_id]
         current_lp = int(target_player.resources.get("lp", 0))
@@ -153,6 +161,7 @@ class GameEngine:
                     "card_id": attacker_card.card_id,
                     "card_name": attacker_card.name,
                     "defender_card_name": target_card.name if target_card else None,
+                    "defender_position": getattr(target_card, "position", None) if target_card else None,
                     "destroyed_cards": destroyed_cards,
                     "damage": damage,
                     "remaining_lp": new_lp,

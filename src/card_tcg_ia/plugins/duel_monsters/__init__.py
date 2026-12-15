@@ -2,9 +2,12 @@ from card_tcg_ia.core.events import EventBus, GameEvent
 from card_tcg_ia.core.models import Card, GameState, PlayerState, Zone
 from card_tcg_ia.plugins.base import TCGPlugin
 
+SPELL_SUBTYPES = {"normal", "continuous", "equip", "quick_play", "ritual", "field"}
+TRAP_SUBTYPES = {"normal", "continuous", "counter"}
+
 
 class DuelMonsterPlugin(TCGPlugin):
-    """Perfil de Yu-Gi-Oh! con zonas, fases e invocaciones Normal, Avanzada, Ritual y Extra Deck."""
+    """Perfil de Yu-Gi-Oh! con zonas, fases, invocaciones y reglas de Mágicas y Trampas."""
 
     tcg_id = "duel_monsters"
     display_name = "Duelo de Monstruos"
@@ -16,6 +19,8 @@ class DuelMonsterPlugin(TCGPlugin):
         "extra_deck": "Deck Extra",
         "hand": "Mano",
         "field": "Zona de Monstruos",
+        "spell_trap_zone": "Zona de Magias y Trampas",
+        "field_spell": "Zona de Campo",
         "graveyard": "Cementerio",
         "banished": "Destierro",
         "draw": "Fase de Robo",
@@ -32,6 +37,8 @@ class DuelMonsterPlugin(TCGPlugin):
             "extra_deck": Zone(name="extra_deck", cards=[]),
             "hand": Zone(name="hand", cards=[]),
             "field": Zone(name="field", cards=[]),
+            "spell_trap_zone": Zone(name="spell_trap_zone", cards=[]),
+            "field_spell": Zone(name="field_spell", cards=[]),
             "graveyard": Zone(name="graveyard", cards=[]),
             "banished": Zone(name="banished", cards=[]),
         }
@@ -72,261 +79,244 @@ class DuelMonsterPlugin(TCGPlugin):
     def format_label(self, key: str) -> str:
         return self._LABELS.get(key, key)
 
-    def required_tributes(self, card: Card) -> int:
-        """Calcula los tributos requeridos según el Nivel del monstruo."""
-        if card.level <= 4:
-            return 0
-        if card.level <= 6:
-            return 1
-        return 2
-
-    def can_normal_summon(self, state: GameState, player_id: str, card: Card) -> bool:
-        """Verifica fase principal, límite de 1 Invocación Normal/Avanzada por turno y tributos."""
-        if state.phase not in ("main_1", "main_2"):
-            return False
-        player = state.players.get(player_id)
-        if player is None:
-            return False
-        if player.flags.get("normal_summoned_turn") == state.turn:
-            return False
-        needed = self.required_tributes(card)
-        field_zone = player.zones.get("field")
-        available = len(field_zone.cards) if field_zone else 0
-        return available >= needed
-
-    def summon_monster(
+    def set_card(
         self,
         state: GameState,
         player_id: str,
         card_id: str,
-        tribute_card_ids: list[str] | None = None,
-        position: str = "ATK",
         event_bus: EventBus | None = None,
     ) -> bool:
-        """Ejecuta una Invocación Normal o Avanzada (por Tributo) desde la mano al campo."""
-        player = state.players.get(player_id)
-        if player is None:
-            return False
-        hand_zone = player.zones.get("hand")
-        field_zone = player.zones.get("field")
-        if hand_zone is None or field_zone is None:
-            return False
-
-        card_idx = next((i for i, c in enumerate(hand_zone.cards) if c.card_id == card_id), None)
-        if card_idx is None:
-            return False
-
-        card = hand_zone.cards[card_idx]
-        if not self.can_normal_summon(state, player_id, card):
-            return False
-
-        needed = self.required_tributes(card)
-        tributes = list(tribute_card_ids or [])
-        if len(tributes) != needed:
-            return False
-
-        tribute_set = set(tributes)
-        if len(tribute_set) != len(tributes):
-            return False
-
-        graveyard = player.zones.get("graveyard")
-        remaining_field: list[Card] = []
-        tributed_names: list[str] = []
-
-        for fc in field_zone.cards:
-            if fc.card_id in tribute_set:
-                tributed_names.append(fc.name)
-                if graveyard is not None:
-                    graveyard.cards.append(fc)
-            else:
-                remaining_field.append(fc)
-
-        if len(tributed_names) != needed:
-            return False
-
-        field_zone.cards = remaining_field
-        hand_zone.cards.pop(card_idx)
-        card.position = position if position in ("ATK", "DEF") else "ATK"
-        field_zone.cards.append(card)
-        player.flags["normal_summoned_turn"] = state.turn
-
-        if event_bus is not None:
-            summon_kind = "tribute_summon" if needed > 0 else "normal_summon"
-            event_bus.publish(
-                GameEvent(
-                    event_type="MONSTER_SUMMONED",
-                    actor_id=player_id,
-                    payload={
-                        "card_id": card.card_id,
-                        "card_name": card.name,
-                        "level": card.level,
-                        "position": card.position,
-                        "summon_type": summon_kind,
-                        "tributes": tributed_names,
-                        "to_zone": "field",
-                    },
-                )
-            )
-        return True
-
-    def _collect_and_send_materials(
-        self,
-        player: PlayerState,
-        material_ids: list[str],
-        source_zones: tuple[str, ...],
-        destination_zone: str = "graveyard",
-    ) -> list[Card] | None:
-        """Busca materiales únicos en las zonas indicadas y los mueve a destination_zone."""
-        if not material_ids or len(set(material_ids)) != len(material_ids):
-            return None
-        dest = player.zones.get(destination_zone)
-        found: list[Card] = []
-        for mid in material_ids:
-            located = False
-            for zname in source_zones:
-                zone = player.zones.get(zname)
-                if zone is None:
-                    continue
-                idx = next((i for i, c in enumerate(zone.cards) if c.card_id == mid), None)
-                if idx is not None:
-                    found.append(zone.cards.pop(idx))
-                    located = True
-                    break
-            if not located:
-                # Revertir si faltó algún material
-                for item in found:
-                    orig = player.zones.get(source_zones[0])
-                    if orig is not None:
-                        orig.cards.append(item)
-                return None
-        if dest is not None:
-            dest.cards.extend(found)
-        return found
-
-    def summon_ritual(
-        self,
-        state: GameState,
-        player_id: str,
-        ritual_card_id: str,
-        tribute_ids: list[str],
-        position: str = "ATK",
-        event_bus: EventBus | None = None,
-    ) -> bool:
-        """Invoca por Ritual desde la mano si la suma de niveles tributados >= nivel del monstruo."""
+        """Coloca boca abajo (Set) una Mágica o Trampa desde la mano a su zona correspondiente."""
         if state.phase not in ("main_1", "main_2"):
             return False
         player = state.players.get(player_id)
         if player is None:
             return False
         hand = player.zones.get("hand")
-        field = player.zones.get("field")
-        if hand is None or field is None:
-            return False
-        idx = next((i for i, c in enumerate(hand.cards) if c.card_id == ritual_card_id), None)
-        if idx is None:
-            return False
-        card = hand.cards[idx]
-        materials = self._collect_and_send_materials(player, tribute_ids, ("hand", "field"), "graveyard")
-        if not materials:
-            return False
-        if sum(max(0, m.level) for m in materials) < max(0, card.level):
-            graveyard = player.zones.get("graveyard")
-            for m in materials:
-                if graveyard:
-                    graveyard.cards.remove(m)
-                field.cards.append(m)
+        st_zone = player.zones.get("spell_trap_zone")
+        field_spell_zone = player.zones.get("field_spell")
+        if hand is None or st_zone is None:
             return False
 
-        hand.cards.pop(idx)
-        card.position = position if position in ("ATK", "DEF") else "ATK"
-        field.cards.append(card)
+        idx = next((i for i, c in enumerate(hand.cards) if c.card_id == card_id), None)
+        if idx is None:
+            return False
+
+        card = hand.cards[idx]
+        if card.card_type not in ("spell", "trap"):
+            return False
+
+        subtype = (card.card_subtype or "normal").lower()
+        graveyard = player.zones.get("graveyard")
+
+        if card.card_type == "spell" and subtype == "field" and field_spell_zone is not None:
+            if len(field_spell_zone.cards) >= 1:
+                old_field = field_spell_zone.cards.pop(0)
+                if graveyard is not None:
+                    graveyard.cards.append(old_field)
+            hand.cards.pop(idx)
+            card.position = "SET"
+            card.metadata["set_turn"] = state.turn
+            field_spell_zone.cards.append(card)
+            dest_name = "field_spell"
+        else:
+            if len(st_zone.cards) >= 5:
+                return False
+            hand.cards.pop(idx)
+            card.position = "SET"
+            card.metadata["set_turn"] = state.turn
+            st_zone.cards.append(card)
+            dest_name = "spell_trap_zone"
+
         if event_bus is not None:
             event_bus.publish(
                 GameEvent(
-                    event_type="MONSTER_SUMMONED",
+                    event_type="CARD_SET",
                     actor_id=player_id,
                     payload={
                         "card_id": card.card_id,
                         "card_name": card.name,
-                        "summon_type": "ritual_summon",
-                        "position": card.position,
-                        "to_zone": "field",
+                        "card_type": card.card_type,
+                        "card_subtype": subtype,
+                        "to_zone": dest_name,
+                        "zone_label": self.format_label(dest_name),
                     },
                 )
             )
         return True
 
-    def summon_extra_deck(
+    def can_activate_spell_trap(
         self,
         state: GameState,
         player_id: str,
-        extra_card_id: str,
-        material_ids: list[str],
-        summon_type: str = "fusion_summon",
-        position: str = "ATK",
+        card: Card,
+        from_zone: str,
+        in_response_to: str | None = None,
+    ) -> bool:
+        """Evalúa si una Mágica o Trampa puede activarse en el estado y fase actuales."""
+        if card.card_type not in ("spell", "trap"):
+            return False
+
+        is_owner_turn = state.active_player_id == player_id
+        subtype = (card.card_subtype or "normal").lower()
+        set_turn = card.metadata.get("set_turn")
+
+        if card.card_type == "spell":
+            if subtype not in SPELL_SUBTYPES:
+                return False
+            if subtype == "quick_play":
+                if from_zone == "hand":
+                    return is_owner_turn and state.phase in ("main_1", "main_2", "battle")
+                if from_zone == "spell_trap_zone":
+                    return set_turn is None or set_turn < state.turn
+                return False
+
+            # Mágicas normal, continuous, equip, ritual y field se activan en fases principales del turno propio
+            if not is_owner_turn or state.phase not in ("main_1", "main_2"):
+                return False
+            if from_zone == "spell_trap_zone" and set_turn == state.turn:
+                return False
+            return from_zone in ("hand", "spell_trap_zone", "field_spell")
+
+        # Trampas (normal, continuous, counter)
+        if subtype not in TRAP_SUBTYPES:
+            return False
+        if from_zone != "spell_trap_zone":
+            return False
+        if set_turn is not None and set_turn >= state.turn:
+            return False
+        if subtype == "counter":
+            return in_response_to is not None
+        return True
+
+    def detect_playable_spells_traps(
+        self,
+        state: GameState,
+        player_id: str,
+        in_response_to: str | None = None,
+    ) -> list[dict[str, str]]:
+        """Detecta en tiempo real qué Mágicas o Trampas del jugador son activables ahora."""
+        player = state.players.get(player_id)
+        if player is None:
+            return []
+
+        playable: list[dict[str, str]] = []
+        for zname in ("hand", "spell_trap_zone", "field_spell"):
+            zone = player.zones.get(zname)
+            if not zone:
+                continue
+            for card in zone.cards:
+                if self.can_activate_spell_trap(
+                    state=state,
+                    player_id=player_id,
+                    card=card,
+                    from_zone=zname,
+                    in_response_to=in_response_to,
+                ):
+                    playable.append(
+                        {
+                            "card_id": card.card_id,
+                            "card_name": card.name,
+                            "card_type": card.card_type,
+                            "card_subtype": (card.card_subtype or "normal").lower(),
+                            "zone": zname,
+                        }
+                    )
+        return playable
+
+    def activate_spell_trap(
+        self,
+        state: GameState,
+        player_id: str,
+        card_id: str,
+        target_card_id: str | None = None,
+        in_response_to: str | None = None,
         event_bus: EventBus | None = None,
     ) -> bool:
-        """Invoca desde extra_deck (fusion, synchro, xyz, pendulum, link) validando materiales."""
-        if state.phase not in ("main_1", "main_2"):
-            return False
+        """Activa una Mágica o Trampa según su subtipo y gestiona su zona final."""
         player = state.players.get(player_id)
         if player is None:
             return False
-        extra = player.zones.get("extra_deck")
-        field = player.zones.get("field")
-        if extra is None or field is None:
-            return False
-        idx = next((i for i, c in enumerate(extra.cards) if c.card_id == extra_card_id), None)
-        if idx is None:
-            return False
-        card = extra.cards[idx]
 
-        # Validación básica por mecánica
-        if summon_type == "synchro_summon":
-            # Requiere al menos 2 materiales y suma de niveles igual al nivel del Sincronía
-            if len(material_ids) < 2:
-                return False
-        elif summon_type == "xyz_summon":
-            if len(material_ids) < 2:
-                return False
-        elif summon_type == "link_summon":
-            required_links = max(1, int(card.link_rating or card.metadata.get("link_rating", 1)))
-            if len(material_ids) < 1 or len(material_ids) > required_links + 2:
-                return False
-        elif summon_type == "pendulum_summon":
-            scale_min = card.metadata.get("scale_min")
-            scale_max = card.metadata.get("scale_max")
-            if scale_min is not None and scale_max is not None and not (scale_min < card.level < scale_max):
-                return False
+        source_zone_name: str | None = None
+        card_idx: int | None = None
+        for zname in ("spell_trap_zone", "field_spell", "hand"):
+            zone = player.zones.get(zname)
+            if not zone:
+                continue
+            found_idx = next((i for i, c in enumerate(zone.cards) if c.card_id == card_id), None)
+            if found_idx is not None:
+                source_zone_name = zname
+                card_idx = found_idx
+                break
 
-        dest_zone = "graveyard" if summon_type != "xyz_summon" else "banished"
-        materials = self._collect_and_send_materials(player, material_ids, ("field", "hand"), dest_zone)
-        if not materials:
+        if source_zone_name is None or card_idx is None:
             return False
 
-        if summon_type == "synchro_summon":
-            if sum(max(0, m.level) for m in materials) != max(0, card.level):
-                return False
-        elif summon_type == "xyz_summon":
-            target_rank = max(1, int(card.rank or card.level or 1))
-            if any(m.level != target_rank for m in materials):
-                return False
+        source_zone = player.zones[source_zone_name]
+        card = source_zone.cards[card_idx]
 
-        extra.cards.pop(idx)
-        card.position = "ATK" if summon_type == "link_summon" else (position if position in ("ATK", "DEF") else "ATK")
-        field.cards.append(card)
+        if not self.can_activate_spell_trap(
+            state=state,
+            player_id=player_id,
+            card=card,
+            from_zone=source_zone_name,
+            in_response_to=in_response_to,
+        ):
+            return False
+
+        subtype = (card.card_subtype or "normal").lower()
+        graveyard = player.zones.get("graveyard")
+        st_zone = player.zones.get("spell_trap_zone")
+        field_spell_zone = player.zones.get("field_spell")
+
+        if card.card_type == "spell" and subtype == "field" and field_spell_zone is not None:
+            if source_zone is not field_spell_zone:
+                if len(field_spell_zone.cards) >= 1:
+                    old_field = field_spell_zone.cards.pop(0)
+                    if graveyard is not None:
+                        graveyard.cards.append(old_field)
+                source_zone.cards.pop(card_idx)
+                card.position = "ATK"
+                card.metadata.pop("set_turn", None)
+                field_spell_zone.cards.append(card)
+            else:
+                card.position = "ATK"
+                card.metadata.pop("set_turn", None)
+            final_zone = "field_spell"
+        elif subtype in ("continuous", "equip"):
+            if source_zone is not st_zone and st_zone is not None:
+                if len(st_zone.cards) >= 5:
+                    return False
+                source_zone.cards.pop(card_idx)
+                st_zone.cards.append(card)
+            card.position = "ATK"
+            card.metadata.pop("set_turn", None)
+            if subtype == "equip" and target_card_id:
+                card.metadata["equipped_to"] = target_card_id
+            final_zone = "spell_trap_zone"
+        else:
+            # normal, quick_play, ritual o trampas normal/counter van al cementerio tras resolverse
+            source_zone.cards.pop(card_idx)
+            card.position = "ATK"
+            card.metadata.pop("set_turn", None)
+            if graveyard is not None:
+                graveyard.cards.append(card)
+            final_zone = "graveyard"
 
         if event_bus is not None:
             event_bus.publish(
                 GameEvent(
-                    event_type="MONSTER_SUMMONED",
+                    event_type="SPELL_TRAP_ACTIVATED",
                     actor_id=player_id,
                     payload={
                         "card_id": card.card_id,
                         "card_name": card.name,
-                        "summon_type": summon_type,
-                        "position": card.position,
-                        "to_zone": "field",
+                        "card_type": card.card_type,
+                        "card_subtype": subtype,
+                        "target_card_id": target_card_id,
+                        "to_zone": final_zone,
+                        "zone_label": self.format_label(final_zone),
                     },
                 )
             )

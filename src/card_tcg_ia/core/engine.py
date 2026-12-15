@@ -111,6 +111,20 @@ class GameEngine:
                     graveyard = owner.zones.get("graveyard")
                     if graveyard is not None:
                         graveyard.cards.append(removed)
+                        st_zone = owner.zones.get("spell_trap_zone")
+                        if st_zone is not None:
+                            kept_st = []
+                            for st_card in st_zone.cards:
+                                if (
+                                    st_card.card_type == "spell"
+                                    and (st_card.card_subtype or "").lower() == "equip"
+                                    and st_card.metadata.get("equipped_to") == card_to_destroy_id
+                                ):
+                                    st_card.metadata.pop("equipped_to", None)
+                                    graveyard.cards.append(st_card)
+                                else:
+                                    kept_st.append(st_card)
+                            st_zone.cards = kept_st
                     return removed.name
             return card_to_destroy_id
 

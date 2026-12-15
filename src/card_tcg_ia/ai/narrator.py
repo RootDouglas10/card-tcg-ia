@@ -44,6 +44,8 @@ class AnimeNarrator:
             "DAMAGE_DEALT",
             "GAME_OVER",
             "MONSTER_SUMMONED",
+            "CARD_SET",
+            "SPELL_TRAP_ACTIVATED",
         ):
             self.event_bus.subscribe(event_type, self._handle_event)
 
@@ -64,6 +66,30 @@ class AnimeNarrator:
                 headline="¡DUELO DECIDIDO!",
                 body=f"Los LP de {loser_id} llegan a 0. ¡{winner_id} se alza con la victoria!",
                 tags=["fin", "victoria"],
+            )
+
+        if event.event_type == "CARD_SET":
+            card_name = payload.get("card_name", "una carta")
+            to_zone = payload.get("zone_label") or payload.get("to_zone", "zona de magias y trampas")
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline="¡CARTA COLOCADA BOCA ABAJO!",
+                body=f"{actor} coloca {card_name} boca abajo en {to_zone}.",
+                tags=["colocacion", "sigilo"],
+            )
+
+        if event.event_type == "SPELL_TRAP_ACTIVATED":
+            card_name = payload.get("card_name", "una carta")
+            subtype = str(payload.get("card_subtype", "normal")).upper()
+            kind_label = "MÁGICA" if payload.get("card_type") == "spell" else "TRAMPA"
+            to_zone = payload.get("zone_label") or payload.get("to_zone", "cementerio")
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline=f"¡ACTIVACIÓN {kind_label} ({subtype})!",
+                body=f"{actor} activa {card_name} y su efecto resuelve hacia {to_zone}.",
+                tags=["magia_trampa", "efecto"],
             )
 
         if event.event_type == "MONSTER_SUMMONED":

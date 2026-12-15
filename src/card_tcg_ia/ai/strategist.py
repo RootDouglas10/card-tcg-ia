@@ -22,7 +22,7 @@ class BaseStrategist(ABC):
 
 
 class HeuristicStrategist(BaseStrategist):
-    """Estratega inicial sencillo basado en disponibilidad de mano y mazo."""
+    """Estratega heurístico que prioriza la carta con mayor ataque en mano."""
 
     def suggest_move(self, state: GameState, player_id: str) -> MoveSuggestion:
         player = state.players.get(player_id)
@@ -36,13 +36,13 @@ class HeuristicStrategist(BaseStrategist):
 
         hand_zone = player.zones.get("hand")
         if hand_zone and hand_zone.cards:
-            first_card = hand_zone.cards[0]
+            best_card = max(hand_zone.cards, key=lambda c: c.atk)
             return MoveSuggestion(
                 action_type="PLAY_CARD",
                 player_id=player_id,
-                card_id=first_card.card_id,
-                reason=f"Jugar '{first_card.name}' desde la mano.",
-                confidence=0.7,
+                card_id=best_card.card_id,
+                reason=f"Jugar '{best_card.name}' (ATK {best_card.atk}) desde la mano.",
+                confidence=0.8,
             )
 
         deck_zone = player.zones.get("deck")
@@ -60,3 +60,5 @@ class HeuristicStrategist(BaseStrategist):
             reason="Sin cartas disponibles para robar o jugar.",
             confidence=0.9,
         )
+
+    

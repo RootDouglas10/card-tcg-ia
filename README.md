@@ -63,7 +63,7 @@ Card TCG IA is an independent project, not affiliated with, sponsored by, or end
 - **This license grants no rights over third-party trademarks, logos, or official card artwork.**
 
 - **Contributions to the repository follow the MIT license applicable to the project.**
-
+- 
 ### Key Layout
 
 ```text
@@ -88,12 +88,19 @@ src/card_tcg_ia/
     ├── user_hub.py               # Multi-TCG hub: profile, decks, stats, and tournaments
     └── ygo_hub_cli.py            # Unified CLI view for hub, catalog, and tournaments
 tests/                            # Suite of 23 pytest tests
+```
 
-# Run test suite
+### Run test suite
+```text
 pytest
+```
 
-# Search cards in the catalog and open artwork for the top match
+### Search cards in the catalog and open artwork
+```text
 python -m card_tcg_ia.plugins.ygo_search_cli --fname "Blue-Eyes" --limit 2 --open-art
+```
 
-# Launch the unified player, deck, catalog, and tournament CLI view
+### Launch the unified player, deck, catalog, and tournament CLI view
+```text
 python -m card_tcg_ia.plugins.ygo_hub_cli
+```

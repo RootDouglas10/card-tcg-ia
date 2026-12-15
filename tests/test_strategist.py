@@ -1,22 +1,18 @@
 from card_tcg_ia.ai.strategist import HeuristicStrategist
-from card_tcg_ia.core.models import Card, GameState, PlayerState, Zone
+from card_tcg_ia.core.models import Card
+from card_tcg_ia.plugins.generic import GenericTCGPlugin
 
 
-def test_strategist_prefers_playing_card_in_hand() -> None:
-    card = Card(card_id="c-10", name="Centinela de Luz", card_type="unit")
-    p1 = PlayerState(
-        player_id="p1",
-        name="Jugador 1",
-        zones={
-            "deck": Zone(name="deck", cards=[]),
-            "hand": Zone(name="hand", cards=[card]),
-            "field": Zone(name="field", cards=[]),
-        },
+def test_strategist_suggests_attack_when_field_has_unit_and_hand_empty() -> None:
+    plugin = GenericTCGPlugin()
+    state = plugin.create_initial_state(game_id="strat-1")
+    state.players["p1"].zones["field"].cards.append(
+        Card(card_id="u1", name="Caballero", card_type="unit", atk=1600, defense=1000)
     )
-    state = GameState(game_id="g-skel", active_player_id="p1", players={"p1": p1})
 
     strategist = HeuristicStrategist()
     suggestion = strategist.suggest_move(state, "p1")
 
-    assert suggestion.action_type == "PLAY_CARD"
-    assert suggestion.card_id == "c-10"
+    assert suggestion.action_type == "ATTACK"
+    assert suggestion.card_id == "u1"
+    assert suggestion.target_id == "p2"

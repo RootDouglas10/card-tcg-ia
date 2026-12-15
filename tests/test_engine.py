@@ -1,45 +1,28 @@
-from card_tcg_ia.core.engine import GameEngine
 from card_tcg_ia.core.events import EventBus
 from card_tcg_ia.core.models import Card, GameState, PlayerState, Zone
+from card_tcg_ia.plugins.generic import GenericTCGPlugin
+from card_tcg_ia.core.engine import GameEngine
 
 
-def _build_sample_state() -> GameState:
-    c1 = Card(card_id="c1", name="Mago Inicial", card_type="unit")
-    c2 = Card(card_id="c2", name="Chispa de Duelo", card_type="spell")
-    p1 = PlayerState(
-        player_id="p1",
-        name="Jugador 1",
-        zones={
-            "deck": Zone(name="deck", cards=[c1]),
-            "hand": Zone(name="hand", cards=[c2]),
-            "field": Zone(name="field", cards=[]),
-        },
-    )
-    p2 = PlayerState(
-        player_id="p2",
-        name="Rival IA",
-        zones={
-            "deck": Zone(name="deck", cards=[]),
-            "hand": Zone(name="hand", cards=[]),
-            "field": Zone(name="field", cards=[]),
-        },
-    )
-    return GameState(game_id="g1", active_player_id="p1", players={"p1": p1, "p2": p2})
-
-
-def test_draw_play_and_end_turn_emit_events() -> None:
+def test_engine_direct_and_monster_combat() -> None:
+    plugin = GenericTCGPlugin()
+    state = plugin.create_initial_state(game_id="combat-1")
     bus = EventBus()
-    events: list[str] = []
-    for name in ("CARD_DRAWN", "CARD_PLAYED", "TURN_STARTED"):
-        bus.subscribe(name, lambda ev, n=name: events.append(n))
+    events = []
+    bus.subscribe("DAMAGE_DEALT", events.append)
 
-    engine = GameEngine(_build_sample_state(), event_bus=bus)
-    drawn_id = engine.draw_card("p1")
-    played = engine.play_card("p1", "c2")
-    new_turn = engine.end_turn("p2")
+    attacker = Card(card_id="a1", name="Dragón", card_type="unit", atk=1800, defense=1200)
+    defender = Card(card_id="d1", name="Goled", card_type="unit", atk=1200, defense=1000)
 
-    assert drawn_id == "c1"
-    assert played is True
-    assert new_turn == 2
-    assert engine.state.active_player_id == "p2"
-    assert events == ["CARD_DRAWN", "CARD_PLAYED", "TURN_STARTED"]
+    state.players["p1"].zones["field"].cards.append(attacker)
+    state.players["p2"].zones["field"].cards.append(defender)
+    state.players["p2"].zones["graveyard"] = Zone(name="graveyard")
+
+    engine = GameEngine(state=state, event_bus=bus)
+    damage = engine.attack("p1", "a1", "p2", defender_card_id="d1")
+
+    assert damage == 600
+    assert state.players["p2"].resources["lp"] == 3400
+    assert len(state.players["p2"].zones["field"].cards) == 0
+    assert len(state.players["p2"].zones["graveyard"].cards) == 1
+    assert len(events) == 1

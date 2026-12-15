@@ -1,4 +1,6 @@
-﻿# Card TCG IA — Multi-TCG AI & Duel Engine
+﻿![Card TCG IA Banner](assets/banner.png)
+
+# Card TCG IA — Multi-TCG AI & Duel Engine
 
 [Español](#español) | [English](#english)
 
@@ -201,5 +203,5 @@ Project source code licensing is governed by the `LICENSE` file in the repositor
 
 * This license section grants no rights over third-party trademarks, logos, or official card artwork.
 * Contributions to the repository follow the license applicable to the files they modify.[cite: 8]
-﻿![Card TCG IA Banner](assets/banner.png)
+
 

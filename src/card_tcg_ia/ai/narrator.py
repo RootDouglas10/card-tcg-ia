@@ -12,6 +12,18 @@ class NarrationLine(BaseModel):
     tags: list[str] = Field(default_factory=list)
 
 
+_SUMMON_LABELS: dict[str, str] = {
+    "normal_summon": "INVOCACIÓN NORMAL",
+    "tribute_summon": "INVOCACIÓN AVANZADA",
+    "ritual_summon": "INVOCACIÓN DE RITUAL",
+    "fusion_summon": "INVOCACIÓN DE FUSIÓN",
+    "synchro_summon": "INVOCACIÓN DE SINCRONÍA",
+    "xyz_summon": "INVOCACIÓN XYZ",
+    "pendulum_summon": "INVOCACIÓN PÉNDULO",
+    "link_summon": "INVOCACIÓN DE ENLACE",
+}
+
+
 class AnimeNarrator:
     """Traduce eventos de GameEngine en anuncios y narración dramática estilo anime."""
 
@@ -31,6 +43,7 @@ class AnimeNarrator:
             "TURN_ENDED",
             "DAMAGE_DEALT",
             "GAME_OVER",
+            "MONSTER_SUMMONED",
         ):
             self.event_bus.subscribe(event_type, self._handle_event)
 
@@ -53,9 +66,24 @@ class AnimeNarrator:
                 tags=["fin", "victoria"],
             )
 
+        if event.event_type == "MONSTER_SUMMONED":
+            card_name = payload.get("card_name", "un monstruo")
+            summon_type = str(payload.get("summon_type", "normal_summon"))
+            headline = f"¡{_SUMMON_LABELS.get(summon_type, summon_type.upper())}!"
+            position = payload.get("position", "ATK")
+            tributes = payload.get("tributes") or []
+            tribute_text = f" Tributando a {', '.join(tributes)}." if tributes else ""
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline=headline,
+                body=f"{actor} invoca a {card_name} en posición {position}.{tribute_text}",
+                tags=["invocacion", summon_type],
+            )
+
         if event.event_type == "TURN_STARTED":
             turn = payload.get("turn", "?")
-            phase = str(payload.get("phase", "")).upper()
+            phase = str(payload.get("phase_label") or payload.get("phase", "")).upper()
             return NarrationLine(
                 event_type=event.event_type,
                 style=self.style,
@@ -132,5 +160,3 @@ class AnimeNarrator:
             body=f"{actor} cierra su movimiento por ahora, pero la batalla está lejos de terminar.",
             tags=["cierre"],
         )
-
-    

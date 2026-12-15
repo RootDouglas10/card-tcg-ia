@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "card-tcg-ia"
+version = "0.1.0a1"
+description = "Motor multi-TCG asistido por IA con narrativa y ritmo estilo anime"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "rich>=13.7.0",
+    "pydantic>=2.6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

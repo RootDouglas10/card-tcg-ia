@@ -40,6 +40,30 @@
 - **Linux:** **Supported** (the Python engine, Pydantic models, `pytest`, and standard-library HTTP catalog clients run on standard Linux distributions; CLI artwork opening uses `xdg-open`).
 - **macOS:** **Supported** (the Python code, test suite, and catalog queries run on macOS; CLI artwork opening uses `open`).
 
+### Legal
+
+Card TCG IA is an independent project, not affiliated with, sponsored by, or endorsed by Konami, The Pokémon Company, Nintendo, Game Freak, Creatures, or YGOPRODeck.
+
+- **All game names, franchises, card names, decks, mechanics, characters, and trademarks are the property of their respective owners.**
+
+- **This repository does not bundle proprietary Konami or The Pokémon Company databases or automate access to private mobile game accounts.**
+
+- **Card catalog data and artwork URLs retrieved by the catalog clients come from public sources such as the YGOPRODeck API and Pokémon TCG API, subject to their own terms and rate limits.**
+
+### Copyright
+- **Copyright (c) 2026 the Card TCG IA authors (as recorded per commit author in the Git history).**
+
+- **Original code written for the engine, plugins, narrator, strategist, catalogs, hub, and test suite belongs to its respective authors in the repository.**
+
+- **Card artwork, official designs, third-party trademarks, and catalog data remain subject to the copyrights and terms of their respective owners or providers.**
+
+### License
+- **Project source code is licensed under the MIT license included in the LICENSE file at the repository root.**
+
+- **This license grants no rights over third-party trademarks, logos, or official card artwork.**
+
+- **Contributions to the repository follow the MIT license applicable to the project.**
+
 ### Key Layout
 
 ```text

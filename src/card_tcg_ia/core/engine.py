@@ -5,10 +5,10 @@ from card_tcg_ia.core.models import GameState
 class GameEngine:
     """Motor agnóstico que muta el estado de la partida y emite eventos."""
 
-    def __init__(self, state: GameState, event_bus: EventBus | None = None ) -> None:
+    def __init__(self, state: GameState, event_bus: EventBus | None = None) -> None:
         self.state = state
         self.event_bus = event_bus or EventBus()
-        self.winner_id: str | None = None 
+        self.winner_id: str | None = None
         self.game_over: bool = False
 
     def draw_card(self, player_id: str, deck_zone: str = "deck", hand_zone: str = "hand") -> str | None:
@@ -159,6 +159,23 @@ class GameEngine:
                 },
             )
         )
+
+        if new_lp <= 0 and not self.game_over:
+            self.game_over = True
+            winner_id = next((pid for pid in self.state.players if pid != target_player_id), attacker_id)
+            self.winner_id = winner_id
+            self.event_bus.publish(
+                GameEvent(
+                    event_type="GAME_OVER",
+                    actor_id=winner_id,
+                    payload={
+                        "winner_id": winner_id,
+                        "loser_id": target_player_id,
+                        "reason": "lp_zero",
+                    },
+                )
+            )
+
         return damage
 
     def end_turn(self, next_player_id: str, first_phase: str = "draw") -> int:

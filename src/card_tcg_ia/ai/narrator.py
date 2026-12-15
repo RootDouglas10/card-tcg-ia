@@ -30,6 +30,7 @@ class AnimeNarrator:
             "DECK_EMPTY",
             "TURN_ENDED",
             "DAMAGE_DEALT",
+            "GAME_OVER",
         ):
             self.event_bus.subscribe(event_type, self._handle_event)
 
@@ -40,6 +41,17 @@ class AnimeNarrator:
     def narrate(self, event: GameEvent) -> NarrationLine:
         actor = event.payload.get("actor_name") or event.actor_id or "El duelista"
         payload = event.payload
+
+        if event.event_type == "GAME_OVER":
+            winner_id = payload.get("winner_id", actor)
+            loser_id = payload.get("loser_id", "el rival")
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline="¡DUELO DECIDIDO!",
+                body=f"Los LP de {loser_id} llegan a 0. ¡{winner_id} se alza con la victoria!",
+                tags=["fin", "victoria"],
+            )
 
         if event.event_type == "TURN_STARTED":
             turn = payload.get("turn", "?")
@@ -120,3 +132,5 @@ class AnimeNarrator:
             body=f"{actor} cierra su movimiento por ahora, pero la batalla está lejos de terminar.",
             tags=["cierre"],
         )
+
+    

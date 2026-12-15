@@ -57,15 +57,6 @@ class AnimeNarrator:
             "POSITION_CHANGED",
             "PHASE_TRIGGER_ACTIVATED",
             "BATTLE_TRIGGER_ACTIVATED",
-            "CHAIN_LINK_ADDED",
-            "CHAIN_RESOLVED",
-            "CARD_EFFECT_RESOLVED",
-            "EXTRA_MONSTER_PLACED",
-            "PENDULUM_SCALE_SET",
-            "XYZ_MATERIAL_DETACHED",
-            "POSITION_CHANGED",
-            "PHASE_TRIGGER_ACTIVATED",
-            "BATTLE_TRIGGER_ACTIVATED",
         ):
             self.event_bus.subscribe(event_type, self._handle_event)
 
@@ -108,6 +99,107 @@ class AnimeNarrator:
                 headline="¡PODER DIVINO EGIPCIO!",
                 body=f"El cielo resuena: {card_name} desata {effect} sobre el duelo.",
                 tags=["dios_egipcio", "divino"],
+            )
+
+        if event.event_type == "CHAIN_LINK_ADDED":
+            link_num = payload.get("chain_link", 1)
+            card_name = payload.get("card_name", "un efecto")
+            speed = payload.get("spell_speed", 1)
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline=f"¡ESLABÓN DE CADENA {link_num}!",
+                body=f"¡Respuesta inmediata! {actor} encadena {card_name} (Spell Speed {speed}).",
+                tags=["cadena", "respuesta"],
+            )
+
+        if event.event_type == "CHAIN_RESOLVED":
+            count = payload.get("resolved_count", 0)
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline="¡RESOLUCIÓN DE CADENA!",
+                body=f"La secuencia inversa concluye tras resolver {count} eslabón(es) en el campo.",
+                tags=["cadena", "resolucion"],
+            )
+
+        if event.event_type == "CARD_EFFECT_RESOLVED":
+            card_name = payload.get("card_name", "una carta")
+            effect_key = payload.get("effect_key", "efecto")
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline="¡EFECTO RESUELTO!",
+                body=f"El poder de {card_name} ({effect_key}) se manifiesta a favor de {actor}.",
+                tags=["efecto", "resolucion"],
+            )
+
+        if event.event_type == "EXTRA_MONSTER_PLACED":
+            card_name = payload.get("card_name", "un monstruo del Deck Extra")
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline="¡ZONA DE MONSTRUOS EXTRA!",
+                body=f"{actor} posiciona a {card_name} en la Zona de Monstruos Extra.",
+                tags=["extra_zone", "invocacion"],
+            )
+
+        if event.event_type == "PENDULUM_SCALE_SET":
+            card_name = payload.get("card_name", "un monstruo Péndulo")
+            side = "izquierda" if payload.get("side") == "left" else "derecha"
+            scale = payload.get("scale", "?")
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline=f"¡ESCALA DE PÉNDULO {scale}!",
+                body=f"¡El péndulo oscila! {actor} fija a {card_name} en la escala {side} (Escala {scale}).",
+                tags=["pendulo", "escala"],
+            )
+
+        if event.event_type == "XYZ_MATERIAL_DETACHED":
+            xyz_name = payload.get("xyz_card_name", "su monstruo Xyz")
+            mat_name = payload.get("material_name", "un material")
+            rem = payload.get("remaining_materials", 0)
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline="¡MATERIAL XYZ DESACOPLADO!",
+                body=f"{actor} desacopla {mat_name} de {xyz_name} para liberar su habilidad (restantes: {rem}).",
+                tags=["xyz", "material"],
+            )
+
+        if event.event_type == "POSITION_CHANGED":
+            card_name = payload.get("card_name", "su monstruo")
+            from_pos = payload.get("from_position", "ATK")
+            to_pos = payload.get("to_position", "DEF")
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline=f"¡CAMBIO A POSICIÓN {to_pos}!",
+                body=f"{actor} cambia tácticamente a {card_name} de {from_pos} a {to_pos}.",
+                tags=["posicion", "tactica"],
+            )
+
+        if event.event_type == "PHASE_TRIGGER_ACTIVATED":
+            card_name = payload.get("card_name", "una carta")
+            phase = str(payload.get("phase", "")).upper()
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline=f"¡EFECTO DE FASE ({phase})!",
+                body=f"Al entrar en {phase}, el efecto latente de {card_name} se dispara para {actor}.",
+                tags=["trigger", "fase"],
+            )
+
+        if event.event_type == "BATTLE_TRIGGER_ACTIVATED":
+            card_name = payload.get("card_name", "un monstruo")
+            step = str(payload.get("step", "combate")).upper()
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline=f"¡DISPARADOR DE BATALLA ({step})!",
+                body=f"En pleno choque ({step}), {card_name} activa su habilidad de combate.",
+                tags=["trigger", "combate"],
             )
 
         if event.event_type == "CARD_SET":

@@ -1,212 +1,227 @@
-from pydantic import BaseModel, Field
 from card_tcg_ia.core.events import EventBus, GameEvent
+from card_tcg_ia.core.models import GameState
 
 
-class NarrationLine(BaseModel):
-    """Línea narrativa generada a partir de un evento de la partida."""
+class GameEngine:
+    """Motor agnóstico que muta el estado de la partida y emite eventos."""
 
-    event_type: str
-    style: str = "shonen_duel"
-    headline: str
-    body: str
-    tags: list[str] = Field(default_factory=list)
+    def __init__(self, state: GameState, event_bus: EventBus | None = None) -> None:
+        self.state = state
+        self.event_bus = event_bus or EventBus()
+        self.winner_id: str | None = None
+        self.game_over: bool = False
 
-
-_SUMMON_LABELS: dict[str, str] = {
-    "normal_summon": "INVOCACIÓN NORMAL",
-    "tribute_summon": "INVOCACIÓN AVANZADA",
-    "ritual_summon": "INVOCACIÓN DE RITUAL",
-    "fusion_summon": "INVOCACIÓN DE FUSIÓN",
-    "synchro_summon": "INVOCACIÓN DE SINCRONÍA",
-    "xyz_summon": "INVOCACIÓN XYZ",
-    "pendulum_summon": "INVOCACIÓN PÉNDULO",
-    "link_summon": "INVOCACIÓN DE ENLACE",
-}
-
-
-class AnimeNarrator:
-    """Traduce eventos de GameEngine en anuncios y narración dramática estilo anime."""
-
-    def __init__(self, event_bus: EventBus, style: str = "shonen_duel") -> None:
-        self.event_bus = event_bus
-        self.style = style
-        self.history: list[NarrationLine] = []
-        self._register_handlers()
-
-    def _register_handlers(self) -> None:
-        for event_type in (
-            "TURN_STARTED",
-            "PHASE_CHANGED",
-            "CARD_DRAWN",
-            "CARD_PLAYED",
-            "DECK_EMPTY",
-            "TURN_ENDED",
-            "DAMAGE_DEALT",
-            "GAME_OVER",
-            "MONSTER_SUMMONED",
-            "CARD_SET",
-            "SPELL_TRAP_ACTIVATED",
-            "TOKEN_CREATED",
-            "EGYPTIAN_GOD_EFFECT",
-        ):
-            self.event_bus.subscribe(event_type, self._handle_event)
-
-    def _handle_event(self, event: GameEvent) -> None:
-        line = self.narrate(event)
-        self.history.append(line)
-
-    def narrate(self, event: GameEvent) -> NarrationLine:
-        actor = event.payload.get("actor_name") or event.actor_id or "El duelista"
-        payload = event.payload
-
-        if event.event_type == "GAME_OVER":
-            winner_id = payload.get("winner_id", actor)
-            loser_id = payload.get("loser_id", "el rival")
-            return NarrationLine(
-                event_type=event.event_type,
-                style=self.style,
-                headline="¡DUELO DECIDIDO!",
-                body=f"Los LP de {loser_id} llegan a 0. ¡{winner_id} se alza con la victoria!",
-                tags=["fin", "victoria"],
+    def draw_card(self, player_id: str, deck_zone: str = "deck", hand_zone: str = "hand") -> str | None:
+        player = self.state.players[player_id]
+        deck = player.zones[deck_zone]
+        if not deck.cards:
+            self.event_bus.publish(
+                GameEvent(
+                    event_type="DECK_EMPTY",
+                    actor_id=player_id,
+                    payload={"zone": deck_zone},
+                )
             )
+            return None
 
-        if event.event_type == "TOKEN_CREATED":
-            card_name = payload.get("card_name", "una Ficha")
-            position = payload.get("position", "ATK")
-            return NarrationLine(
-                event_type=event.event_type,
-                style=self.style,
-                headline="¡FICHA INVOCADA!",
-                body=f"{actor} materializa {card_name} en posición {position}.",
-                tags=["token", "ficha"],
+        card = deck.cards.pop(0)
+        player.zones[hand_zone].cards.append(card)
+        self.event_bus.publish(
+            GameEvent(
+                event_type="CARD_DRAWN",
+                actor_id=player_id,
+                payload={"card_id": card.card_id, "card_name": card.name},
             )
-
-        if event.event_type == "EGYPTIAN_GOD_EFFECT":
-            card_name = payload.get("card_name", "un Dios Egipcio")
-            effect = payload.get("effect", "divine_power")
-            return NarrationLine(
-                event_type=event.event_type,
-                style=self.style,
-                headline="¡PODER DIVINO EGIPCIO!",
-                body=f"El cielo resuena: {card_name} desata {effect} sobre el duelo.",
-                tags=["dios_egipcio", "divino"],
-            )
-
-        if event.event_type == "CARD_SET":
-            card_name = payload.get("card_name", "una carta")
-            to_zone = payload.get("zone_label") or payload.get("to_zone", "zona de magias y trampas")
-            return NarrationLine(
-                event_type=event.event_type,
-                style=self.style,
-                headline="¡CARTA COLOCADA BOCA ABAJO!",
-                body=f"{actor} coloca {card_name} boca abajo en {to_zone}.",
-                tags=["colocacion", "sigilo"],
-            )
-
-        if event.event_type == "SPELL_TRAP_ACTIVATED":
-            card_name = payload.get("card_name", "una carta")
-            subtype = str(payload.get("card_subtype", "normal")).upper()
-            kind_label = "MÁGICA" if payload.get("card_type") == "spell" else "TRAMPA"
-            to_zone = payload.get("zone_label") or payload.get("to_zone", "cementerio")
-            return NarrationLine(
-                event_type=event.event_type,
-                style=self.style,
-                headline=f"¡ACTIVACIÓN {kind_label} ({subtype})!",
-                body=f"{actor} activa {card_name} y su efecto resuelve hacia {to_zone}.",
-                tags=["magia_trampa", "efecto"],
-            )
-
-        if event.event_type == "MONSTER_SUMMONED":
-            card_name = payload.get("card_name", "un monstruo")
-            summon_type = str(payload.get("summon_type", "normal_summon"))
-            headline = f"¡{_SUMMON_LABELS.get(summon_type, summon_type.upper())}!"
-            position = payload.get("position", "ATK")
-            tributes = payload.get("tributes") or []
-            tribute_text = f" Tributando a {', '.join(tributes)}." if tributes else ""
-            return NarrationLine(
-                event_type=event.event_type,
-                style=self.style,
-                headline=headline,
-                body=f"{actor} invoca a {card_name} en posición {position}.{tribute_text}",
-                tags=["invocacion", summon_type],
-            )
-
-        if event.event_type == "TURN_STARTED":
-            turn = payload.get("turn", "?")
-            phase = str(payload.get("phase_label") or payload.get("phase", "")).upper()
-            return NarrationLine(
-                event_type=event.event_type,
-                style=self.style,
-                headline=f"TURNO {turn} — FASE {phase}",
-                body=f"El aire vibra en la arena: {actor} asume el control y el duelo entra en su siguiente acto.",
-                tags=["turno", "tension"],
-            )
-
-        if event.event_type == "PHASE_CHANGED":
-            phase_label = payload.get("phase_label") or str(payload.get("to_phase", "")).upper()
-            return NarrationLine(
-                event_type=event.event_type,
-                style=self.style,
-                headline=f"CAMBIO DE FASE: {str(phase_label).upper()}",
-                body=f"La tensión sube: {actor} avanza hacia {phase_label} con la mirada fija en su objetivo.",
-                tags=["fase", "ritmo"],
-            )
-
-        if event.event_type == "CARD_DRAWN":
-            card_name = payload.get("card_name", "una carta misteriosa")
-            return NarrationLine(
-                event_type=event.event_type,
-                style=self.style,
-                headline="¡ROBO DECISIVO!",
-                body=f"Con determinación, {actor} extrae {card_name} del mazo. ¿Será la carta que cambie el destino?",
-                tags=["robo", "climax"],
-            )
-
-        if event.event_type == "CARD_PLAYED":
-            card_name = payload.get("card_name", "una carta")
-            to_zone = payload.get("zone_label") or payload.get("to_zone", "campo")
-            return NarrationLine(
-                event_type=event.event_type,
-                style=self.style,
-                headline=f"¡ENTRADA EN {str(to_zone).upper()}!",
-                body=f"¡Un destello recorre el tablero! {actor} despliega {card_name} en {to_zone} y sacude el combate.",
-                tags=["jugada", "impacto"],
-            )
-
-        if event.event_type == "DECK_EMPTY":
-            return NarrationLine(
-                event_type=event.event_type,
-                style=self.style,
-                headline="¡SIN CARTAS EN EL MAZO!",
-                body=f"El mazo de {actor} ha quedado vacío; cada decisión ahora pesa como un abismo.",
-                tags=["limite", "dramatico"],
-            )
-
-        if event.event_type == "DAMAGE_DEALT":
-            card_name = payload.get("card_name", "su carta")
-            defender_card_name = payload.get("defender_card_name")
-            destroyed_cards = payload.get("destroyed_cards") or []
-            damage = payload.get("damage", 0)
-            remaining_lp = payload.get("remaining_lp", "?")
-
-            extra = ""
-            if destroyed_cards:
-                extra = f" Cartas destruidas: {', '.join(destroyed_cards)}."
-            elif defender_card_name:
-                extra = f" Enfrentó a {defender_card_name}."
-
-            return NarrationLine(
-                event_type=event.event_type,
-                style=self.style,
-                headline=f"¡IMPACTO DE {damage} PTS!",
-                body=f"{actor} ataca con {card_name}, causando {damage} de daño.{extra} LP restantes: {remaining_lp}.",
-                tags=["combate", "dano"],
-            )
-
-        return NarrationLine(
-            event_type=event.event_type,
-            style=self.style,
-            headline="FIN DE TURNO",
-            body=f"{actor} cierra su movimiento por ahora, pero la batalla está lejos de terminar.",
-            tags=["cierre"],
         )
+        return card.card_id
+
+    def play_card(self, player_id: str, card_id: str, hand_zone: str = "hand", field_zone: str = "field") -> bool:
+        player = self.state.players[player_id]
+        hand = player.zones[hand_zone]
+        for idx, card in enumerate(hand.cards):
+            if card.card_id == card_id:
+                moved = hand.cards.pop(idx)
+                player.zones[field_zone].cards.append(moved)
+                self.event_bus.publish(
+                    GameEvent(
+                        event_type="CARD_PLAYED",
+                        actor_id=player_id,
+                        payload={
+                            "card_id": moved.card_id,
+                            "card_name": moved.name,
+                            "to_zone": field_zone,
+                        },
+                    )
+                )
+                return True
+        return False
+
+    def advance_phase(self, next_phase: str) -> str:
+        previous_phase = self.state.phase
+        self.state.phase = next_phase
+        self.event_bus.publish(
+            GameEvent(
+                event_type="PHASE_CHANGED",
+                actor_id=self.state.active_player_id,
+                payload={
+                    "turn": self.state.turn,
+                    "from_phase": previous_phase,
+                    "to_phase": next_phase,
+                },
+            )
+        )
+        return self.state.phase
+
+    def attack(
+        self,
+        attacker_id: str,
+        card_id: str,
+        defender_id: str,
+        defender_card_id: str | None = None,
+        field_zone: str = "field",
+    ) -> int:
+        attacker_player = self.state.players[attacker_id]
+        defender_player = self.state.players[defender_id]
+
+        attacker_field = attacker_player.zones.get(field_zone)
+        attacker_card = next(
+            (c for c in (attacker_field.cards if attacker_field else []) if c.card_id == card_id),
+            None,
+        )
+        if attacker_card is None or attacker_field is None:
+            return 0
+
+        defender_field = defender_player.zones.get(field_zone)
+        defender_cards = defender_field.cards if defender_field else []
+
+        target_card = None
+        if defender_card_id:
+            target_card = next((c for c in defender_cards if c.card_id == defender_card_id), None)
+        elif defender_cards:
+            target_card = defender_cards[0]
+
+        def _destroy_card(owner_player_id: str, card_to_destroy_id: str) -> str:
+            owner = self.state.players[owner_player_id]
+            f_zone = owner.zones.get(field_zone)
+            if not f_zone:
+                return card_to_destroy_id
+            for idx, c in enumerate(f_zone.cards):
+                if c.card_id == card_to_destroy_id:
+                    removed = f_zone.cards.pop(idx)
+                    is_token = getattr(removed, "card_type", "").lower() == "token" or bool(
+                        getattr(removed, "metadata", {}).get("is_token")
+                    )
+                    graveyard = owner.zones.get("graveyard")
+                    if graveyard is not None and not is_token:
+                        graveyard.cards.append(removed)
+
+                    st_zone = owner.zones.get("spell_trap_zone")
+                    if st_zone is not None and graveyard is not None:
+                        kept_st = []
+                        for st_card in st_zone.cards:
+                            if (
+                                st_card.card_type == "spell"
+                                and (st_card.card_subtype or "").lower() == "equip"
+                                and st_card.metadata.get("equipped_to") == card_to_destroy_id
+                            ):
+                                st_card.metadata.pop("equipped_to", None)
+                                graveyard.cards.append(st_card)
+                            else:
+                                kept_st.append(st_card)
+                        st_zone.cards = kept_st
+                    return removed.name
+            return card_to_destroy_id
+
+        damage = 0
+        target_player_id = defender_id
+        destroyed_cards: list[str] = []
+
+        if target_card is None:
+            # Ataque directo a LP
+            damage = max(0, int(attacker_card.atk))
+            target_player_id = defender_id
+        else:
+            atk_val = int(attacker_card.atk)
+            is_defense = getattr(target_card, "position", "ATK") == "DEF"
+            target_stat = int(target_card.defense) if is_defense else int(target_card.atk)
+
+            if is_defense:
+                if atk_val > target_stat:
+                    destroyed_cards.append(_destroy_card(defender_id, target_card.card_id))
+                damage = 0
+                target_player_id = defender_id
+            else:
+                if atk_val > target_stat:
+                    destroyed_cards.append(_destroy_card(defender_id, target_card.card_id))
+                    damage = atk_val - target_stat
+                    target_player_id = defender_id
+                elif atk_val < target_stat:
+                    destroyed_cards.append(_destroy_card(attacker_id, attacker_card.card_id))
+                    damage = target_stat - atk_val
+                    target_player_id = attacker_id
+                else:
+                    destroyed_cards.append(_destroy_card(defender_id, target_card.card_id))
+                    destroyed_cards.append(_destroy_card(attacker_id, attacker_card.card_id))
+                    damage = 0
+                    target_player_id = defender_id
+
+        target_player = self.state.players[target_player_id]
+        current_lp = int(target_player.resources.get("lp", 0))
+        new_lp = max(0, current_lp - damage)
+        target_player.resources["lp"] = new_lp
+
+        self.event_bus.publish(
+            GameEvent(
+                event_type="DAMAGE_DEALT",
+                actor_id=attacker_id,
+                payload={
+                    "target_player_id": target_player_id,
+                    "card_id": attacker_card.card_id,
+                    "card_name": attacker_card.name,
+                    "defender_card_name": target_card.name if target_card else None,
+                    "defender_position": getattr(target_card, "position", None) if target_card else None,
+                    "destroyed_cards": destroyed_cards,
+                    "damage": damage,
+                    "remaining_lp": new_lp,
+                },
+            )
+        )
+
+        if new_lp <= 0 and not self.game_over:
+            self.game_over = True
+            winner_id = next((pid for pid in self.state.players if pid != target_player_id), attacker_id)
+            self.winner_id = winner_id
+            self.event_bus.publish(
+                GameEvent(
+                    event_type="GAME_OVER",
+                    actor_id=winner_id,
+                    payload={
+                        "winner_id": winner_id,
+                        "loser_id": target_player_id,
+                        "reason": "lp_zero",
+                    },
+                )
+            )
+
+        return damage
+
+    def end_turn(self, next_player_id: str, first_phase: str = "draw") -> int:
+        previous_player = self.state.active_player_id
+        self.event_bus.publish(
+            GameEvent(
+                event_type="TURN_ENDED",
+                actor_id=previous_player,
+                payload={"turn": self.state.turn},
+            )
+        )
+        self.state.turn += 1
+        self.state.active_player_id = next_player_id
+        self.state.phase = first_phase
+        self.event_bus.publish(
+            GameEvent(
+                event_type="TURN_STARTED",
+                actor_id=next_player_id,
+                payload={"turn": self.state.turn, "phase": self.state.phase},
+            )
+        )
+        return self.state.turn

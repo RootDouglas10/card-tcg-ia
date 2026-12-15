@@ -5,9 +5,11 @@ from card_tcg_ia.core.models import GameState
 class GameEngine:
     """Motor agnóstico que muta el estado de la partida y emite eventos."""
 
-    def __init__(self, state: GameState, event_bus: EventBus | None = None) -> None:
+    def __init__(self, state: GameState, event_bus: EventBus | None = None ) -> None:
         self.state = state
         self.event_bus = event_bus or EventBus()
+        self.winner_id: str | None = None 
+        self.game_over: bool = False
 
     def draw_card(self, player_id: str, deck_zone: str = "deck", hand_zone: str = "hand") -> str | None:
         player = self.state.players[player_id]

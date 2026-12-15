@@ -22,7 +22,14 @@ class AnimeNarrator:
         self._register_handlers()
 
     def _register_handlers(self) -> None:
-        for event_type in ("TURN_STARTED", "CARD_DRAWN", "CARD_PLAYED", "DECK_EMPTY", "TURN_ENDED"):
+        for event_type in (
+            "TURN_STARTED",
+            "PHASE_CHANGED",
+            "CARD_DRAWN",
+            "CARD_PLAYED",
+            "DECK_EMPTY",
+            "TURN_ENDED",
+        ):
             self.event_bus.subscribe(event_type, self._handle_event)
 
     def _handle_event(self, event: GameEvent) -> None:
@@ -30,7 +37,7 @@ class AnimeNarrator:
         self.history.append(line)
 
     def narrate(self, event: GameEvent) -> NarrationLine:
-        actor = event.actor_id or "El duelo"
+        actor = event.payload.get("actor_name") or event.actor_id or "El duelista"
         payload = event.payload
 
         if event.event_type == "TURN_STARTED":
@@ -39,9 +46,19 @@ class AnimeNarrator:
             return NarrationLine(
                 event_type=event.event_type,
                 style=self.style,
-                headline=f"¡TURNO {turn} — FASE {phase}!",
-                body=f"El viento cambia en la arena: {actor} toma el centro del escenario y el duelo entra en su siguiente acto.",
+                headline=f"TURNO {turn} — FASE {phase}",
+                body=f"El aire vibra en la arena: {actor} asume el control y el duelo entra en su siguiente acto.",
                 tags=["turno", "tension"],
+            )
+
+        if event.event_type == "PHASE_CHANGED":
+            phase_label = payload.get("phase_label") or str(payload.get("to_phase", "")).upper()
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline=f"CAMBIO DE FASE: {str(phase_label).upper()}",
+                body=f"La tensión sube: {actor} avanza hacia {phase_label} con la mirada fija en su objetivo.",
+                tags=["fase", "ritmo"],
             )
 
         if event.event_type == "CARD_DRAWN":
@@ -50,18 +67,18 @@ class AnimeNarrator:
                 event_type=event.event_type,
                 style=self.style,
                 headline="¡ROBO DECISIVO!",
-                body=f"Con determinación, {actor} extrae **{card_name}** del mazo: ¿será la llave para dar vuelta al combate?",
+                body=f"Con determinación, {actor} extrae {card_name} del mazo. ¿Será la carta que cambie el destino?",
                 tags=["robo", "climax"],
             )
 
         if event.event_type == "CARD_PLAYED":
             card_name = payload.get("card_name", "una carta")
-            to_zone = payload.get("to_zone", "campo")
+            to_zone = payload.get("zone_label") or payload.get("to_zone", "campo")
             return NarrationLine(
                 event_type=event.event_type,
                 style=self.style,
-                headline=f"¡INVOCACIÓN EN {str(to_zone).upper()}!",
-                body=f"¡Un destello recorre el tablero! {actor} despliega **{card_name}** y sacude el rumbo de la batalla.",
+                headline=f"¡ENTRADA EN {str(to_zone).upper()}!",
+                body=f"¡Un destello recorre el tablero! {actor} despliega {card_name} en {to_zone} y sacude el combate.",
                 tags=["jugada", "impacto"],
             )
 
@@ -69,15 +86,15 @@ class AnimeNarrator:
             return NarrationLine(
                 event_type=event.event_type,
                 style=self.style,
-                headline="¡EL MAZO SE HA AGOTADO!",
-                body=f"No quedan más cartas en la reserva de {actor}; cada segundo pesa como un abismo.",
+                headline="¡SIN CARTAS EN EL MAZO!",
+                body=f"El mazo de {actor} ha quedado vacío; cada decisión ahora pesa como un abismo.",
                 tags=["limite", "dramatico"],
             )
 
         return NarrationLine(
             event_type=event.event_type,
             style=self.style,
-            headline="¡CIERRE DE MOVIMIENTO!",
-            body=f"{actor} detiene su ofensiva por un instante, pero la mirada del rival anticipa lo que viene.",
+            headline="FIN DE TURNO",
+            body=f"{actor} cierra su movimiento por ahora, pero la batalla está lejos de terminar.",
             tags=["cierre"],
         )

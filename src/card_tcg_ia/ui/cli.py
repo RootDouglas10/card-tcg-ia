@@ -19,20 +19,30 @@ class DuelCLI:
         )
 
     def render_state_summary(self, state: GameState) -> None:
+        active_name = (
+            state.players[state.active_player_id].name
+            if state.active_player_id in state.players
+            else state.active_player_id
+        )
         lines = [
             f"[bold]Partida:[/bold] {state.game_id} | [bold]TCG:[/bold] {state.tcg_id}",
-            f"[bold]Turno:[/bold] {state.turn} | [bold]Fase:[/bold] {state.phase} | [bold]Turno de:[/bold] {state.active_player_id}",
+            f"[bold]Turno:[/bold] {state.turn} | [bold]Fase:[/bold] {state.phase} | [bold]Turno de:[/bold] {active_name}",
         ]
         for pid, player in state.players.items():
+            deck_count = len(player.zones["deck"].cards) if "deck" in player.zones else 0
             hand_count = len(player.zones["hand"].cards) if "hand" in player.zones else 0
             field_count = len(player.zones["field"].cards) if "field" in player.zones else 0
-            lines.append(f"• {player.name} ({pid}): mano={hand_count}, campo={field_count}")
+            lp = player.resources.get("lp", "-")
+            lines.append(
+                f"• [bold]{player.name}[/bold] ({pid}) [dim]LP: {lp}[/dim] — "
+                f"mazo={deck_count}, mano={hand_count}, campo={field_count}"
+            )
         self.console.print(Panel("\n".join(lines), title="Estado del Duelo", border_style="green"))
 
     def render_narration(self, line: NarrationLine) -> None:
         self.console.print(
             Panel(
-                f"[bold yellow]{line.headline}[/bold yellow]\n{line.body}",
+                f"[bold yellow]{line.headline}[/bold yellow]\n[white]{line.body}[/white]",
                 title=f"Narrador [{line.style}]",
                 border_style="magenta",
             )

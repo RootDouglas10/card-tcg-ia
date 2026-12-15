@@ -5,7 +5,7 @@ from card_tcg_ia.ai.strategist import HeuristicStrategist
 from card_tcg_ia.core.engine import GameEngine
 from card_tcg_ia.core.events import EventBus, GameEvent
 from card_tcg_ia.core.models import Card
-from card_tcg_ia.plugins.generic import GenericTCGPlugin
+from card_tcg_ia.plugins.duel_monsters import DuelMonsterPlugin
 from card_tcg_ia.ui.cli import DuelCLI
 
 console = Console()
@@ -13,12 +13,11 @@ console = Console()
 
 def main() -> None:
     cli = DuelCLI(console=console)
-    plugin = GenericTCGPlugin()
+    plugin = DuelMonsterPlugin()
     bus = EventBus()
-    narrator = AnimeNarrator(event_bus=bus)
     strategist = HeuristicStrategist()
 
-    state = plugin.create_initial_state(game_id="duel-001", p1_name="Akira", p2_name="Kuro")
+    state = plugin.create_initial_state(game_id="duel-002", p1_name="Akira", p2_name="Kuro")
     state.players["p1"].zones["deck"].cards.append(
         Card(card_id="c-01", name="Dragón del Alba", card_type="unit")
     )
@@ -34,9 +33,11 @@ def main() -> None:
         if "to_phase" in event.payload:
             event.payload.setdefault("phase_label", plugin.format_label(str(event.payload["to_phase"])))
 
+    # Se registra primero para que actor_name, zone_label y phase_label existan al narrar
     for ev_type in ("TURN_STARTED", "PHASE_CHANGED", "CARD_DRAWN", "CARD_PLAYED", "DECK_EMPTY", "TURN_ENDED"):
         bus.subscribe(ev_type, enrich_event)
 
+    narrator = AnimeNarrator(event_bus=bus)
     engine = GameEngine(state=state, event_bus=bus)
     cli.render_header("SISTEMA DE DUELO MULTI-TCG INICIADO", __version__)
 
@@ -46,8 +47,8 @@ def main() -> None:
     suggestion = strategist.suggest_move(engine.state, "p1")
     if suggestion.action_type == "PLAY_CARD" and suggestion.card_id:
         engine.play_card("p1", suggestion.card_id)
-    engine.advance_phase(plugin.next_phase(engine.state.phase))
-    engine.advance_phase(plugin.next_phase(engine.state.phase))
+    while engine.state.phase != "end":
+        engine.advance_phase(plugin.next_phase(engine.state.phase))
 
     # Cambio a Turno 2: Kuro (p2)
     engine.end_turn("p2", first_phase="draw")

@@ -7,8 +7,13 @@ class Card(BaseModel):
     card_type: str = "generic"
     atk: int = 0
     defense: int = 0
+    position: str = "ATK"
+    level: int = 0
+    rank: int = 0
+    link_rating: int = 0
+    pendulum_scale: int | None = None
+    card_subtype: str = "normal"
     metadata: dict[str, Any] = Field(default_factory=dict)
-
 
 class Zone(BaseModel):
     """Representa una zona del tablero o área de juego."""

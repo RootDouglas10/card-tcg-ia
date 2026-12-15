@@ -3,7 +3,7 @@ from card_tcg_ia.plugins.base import TCGPlugin
 
 
 class DuelMonsterPlugin(TCGPlugin):
-    """Perfil esqueleto estilo duelo de monstruos para validar multi-TCG."""
+    """Perfil estilo duelo de monstruos para validar mecánicas y zonas de Yu-Gi-Oh!."""
 
     tcg_id = "duel_monsters"
     display_name = "Duelo de Monstruos"
@@ -12,8 +12,11 @@ class DuelMonsterPlugin(TCGPlugin):
     _LABELS = {
         "lp": "Puntos de Vida",
         "deck": "Deck Principal",
+        "extra_deck": "Deck Extra",
         "hand": "Mano",
         "field": "Zona de Monstruos",
+        "graveyard": "Cementerio",
+        "banished": "Destierro",
         "draw": "Fase de Robo",
         "standby": "Fase de Espera",
         "main_1": "Fase Principal 1",
@@ -21,6 +24,16 @@ class DuelMonsterPlugin(TCGPlugin):
         "main_2": "Fase Principal 2",
         "end": "Fase Final",
     }
+
+    def _build_zones(self) -> dict[str, Zone]:
+        return {
+            "deck": Zone(name="deck", cards=[]),
+            "extra_deck": Zone(name="extra_deck", cards=[]),
+            "hand": Zone(name="hand", cards=[]),
+            "field": Zone(name="field", cards=[]),
+            "graveyard": Zone(name="graveyard", cards=[]),
+            "banished": Zone(name="banished", cards=[]),
+        }
 
     def create_initial_state(
         self,
@@ -32,21 +45,13 @@ class DuelMonsterPlugin(TCGPlugin):
             player_id="p1",
             name=p1_name,
             resources={"lp": 8000},
-            zones={
-                "deck": Zone(name="deck", cards=[]),
-                "hand": Zone(name="hand", cards=[]),
-                "field": Zone(name="field", cards=[]),
-            },
+            zones=self._build_zones(),
         )
         p2 = PlayerState(
             player_id="p2",
             name=p2_name,
             resources={"lp": 8000},
-            zones={
-                "deck": Zone(name="deck", cards=[]),
-                "hand": Zone(name="hand", cards=[]),
-                "field": Zone(name="field", cards=[]),
-            },
+            zones=self._build_zones(),
         )
         return GameState(
             game_id=game_id,

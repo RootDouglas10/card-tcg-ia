@@ -1,12 +1,9 @@
 from card_tcg_ia.core.events import EventBus, GameEvent
 from card_tcg_ia.core.models import Card, GameState, PlayerState, Zone
+from card_tcg_ia.plugins.advanced_mechanics import AdvancedDuelMechanics
 from card_tcg_ia.plugins.base import TCGPlugin
-from card_tcg_ia.plugins.advanced_mechanics import AdvancedDuelMechanics
-from card_tcg_ia.plugins.chain_engine import ChainResolver
 from card_tcg_ia.plugins.card_effects import CardEffectRegistry
-from card_tcg_ia.plugins.advanced_mechanics import AdvancedDuelMechanics
 from card_tcg_ia.plugins.chain_engine import ChainResolver
-from card_tcg_ia.plugins.card_effects import CardEffectRegistry
 
 SPELL_SUBTYPES = {"normal", "continuous", "equip", "quick_play", "ritual", "field"}
 TRAP_SUBTYPES = {"normal", "continuous", "counter"}
@@ -37,6 +34,12 @@ class DuelMonsterPlugin(TCGPlugin):
         "main_2": "Fase Principal 2",
         "end": "Fase Final",
     }
+
+    def __init__(self, event_bus: EventBus | None = None) -> None:
+        self.event_bus = event_bus
+        self.chains = ChainResolver(event_bus=event_bus)
+        self.effects = CardEffectRegistry()
+        self.advanced = AdvancedDuelMechanics()
 
     def _build_zones(self) -> dict[str, Zone]:
         return {
@@ -172,7 +175,11 @@ class DuelMonsterPlugin(TCGPlugin):
         player = state.players.get(player_id)
         if player is None:
             return False
-        if player.flags.get("normal_summoned_turn") == state.turn:
+        player_flags = getattr(player, "flags", None)
+        if isinstance(player_flags, dict) and player_flags.get("normal_summoned_turn") == state.turn:
+            return False
+        player_meta = getattr(player, "metadata", None)
+        if isinstance(player_meta, dict) and player_meta.get("normal_summoned_turn") == state.turn:
             return False
         needed = self.required_tributes(card)
         field_zone = player.zones.get("field")
@@ -231,7 +238,13 @@ class DuelMonsterPlugin(TCGPlugin):
         hand_zone.cards.pop(card_idx)
         card.position = position if position in ("ATK", "DEF") else "ATK"
         field_zone.cards.append(card)
-        player.flags["normal_summoned_turn"] = state.turn
+
+        player_flags = getattr(player, "flags", None)
+        if isinstance(player_flags, dict):
+            player_flags["normal_summoned_turn"] = state.turn
+        player_meta = getattr(player, "metadata", None)
+        if isinstance(player_meta, dict):
+            player_meta["normal_summoned_turn"] = state.turn
 
         if event_bus is not None:
             summon_kind = "tribute_summon" if needed > 0 else "normal_summon"
@@ -672,166 +685,3 @@ class DuelMonsterPlugin(TCGPlugin):
             if subtype == "quick_play":
                 if from_zone == "hand":
                     return is_owner_turn and state.phase in ("main_1", "main_2", "battle")
-                if from_zone == "spell_trap_zone":
-                    return set_turn is None or set_turn < state.turn
-                return False
-
-            if not is_owner_turn or state.phase not in ("main_1", "main_2"):
-                return False
-            if from_zone == "spell_trap_zone" and set_turn == state.turn:
-                return False
-            return from_zone in ("hand", "spell_trap_zone", "field_spell")
-
-        if subtype not in TRAP_SUBTYPES:
-            return False
-        if from_zone != "spell_trap_zone":
-            return False
-        if set_turn is not None and set_turn >= state.turn:
-            return False
-        if subtype == "counter":
-            return in_response_to is not None
-        return True
-
-    def detect_playable_spells_traps(
-        self,
-        state: GameState,
-        player_id: str,
-        in_response_to: str | None = None,
-    ) -> list[dict[str, str]]:
-        """Detecta en tiempo real qué Mágicas o Trampas del jugador son activables ahora."""
-        player = state.players.get(player_id)
-        if player is None:
-            return []
-
-        playable: list[dict[str, str]] = []
-        for zname in ("hand", "spell_trap_zone", "field_spell"):
-            zone = player.zones.get(zname)
-            if not zone:
-                continue
-            for card in zone.cards:
-                if self.can_activate_spell_trap(
-                    state=state,
-                    player_id=player_id,
-                    card=card,
-                    from_zone=zname,
-                    in_response_to=in_response_to,
-                ):
-                    playable.append(
-                        {
-                            "card_id": card.card_id,
-                            "card_name": card.name,
-                            "card_type": card.card_type,
-                            "card_subtype": (card.card_subtype or "normal").lower(),
-                            "zone": zname,
-                        }
-                    )
-        return playable
-
-    def activate_spell_trap(
-        self,
-        state: GameState,
-        player_id: str,
-        card_id: str,
-        target_card_id: str | None = None,
-        in_response_to: str | None = None,
-        event_bus: EventBus | None = None,
-    ) -> bool:
-        """Activa una Mágica o Trampa según su subtipo y gestiona su zona final."""
-        player = state.players.get(player_id)
-        if player is None:
-            return False
-
-        source_zone_name: str | None = None
-        card_idx: int | None = None
-        for zname in ("spell_trap_zone", "field_spell", "hand"):
-            zone = player.zones.get(zname)
-            if not zone:
-                continue
-            found_idx = next((i for i, c in enumerate(zone.cards) if c.card_id == card_id), None)
-            if found_idx is not None:
-                source_zone_name = zname
-                card_idx = found_idx
-                break
-
-        if source_zone_name is None or card_idx is None:
-            return False
-
-        source_zone = player.zones[source_zone_name]
-        card = source_zone.cards[card_idx]
-
-        if not self.can_activate_spell_trap(
-            state=state,
-            player_id=player_id,
-            card=card,
-            from_zone=source_zone_name,
-            in_response_to=in_response_to,
-        ):
-            return False
-
-        subtype = (card.card_subtype or "normal").lower()
-        graveyard = player.zones.get("graveyard")
-        st_zone = player.zones.get("spell_trap_zone")
-        field_spell_zone = player.zones.get("field_spell")
-
-        if card.card_type == "spell" and subtype == "field" and field_spell_zone is not None:
-            if source_zone is not field_spell_zone:
-                if len(field_spell_zone.cards) >= 1:
-                    old_field = field_spell_zone.cards.pop(0)
-                    if graveyard is not None and not self._is_token(old_field):
-                        graveyard.cards.append(old_field)
-                source_zone.cards.pop(card_idx)
-                card.position = "ATK"
-                card.metadata.pop("set_turn", None)
-                field_spell_zone.cards.append(card)
-            else:
-                card.position = "ATK"
-                card.metadata.pop("set_turn", None)
-            final_zone = "field_spell"
-        elif subtype in ("continuous", "equip"):
-            if source_zone is not st_zone and st_zone is not None:
-                if len(st_zone.cards) >= 5:
-                    return False
-                source_zone.cards.pop(card_idx)
-                st_zone.cards.append(card)
-            card.position = "ATK"
-            card.metadata.pop("set_turn", None)
-            if subtype == "equip" and target_card_id:
-                card.metadata["equipped_to"] = target_card_id
-            final_zone = "spell_trap_zone"
-        else:
-            source_zone.cards.pop(card_idx)
-            card.position = "ATK"
-            card.metadata.pop("set_turn", None)
-            if graveyard is not None:
-                graveyard.cards.append(card)
-            final_zone = "graveyard"
-
-        if event_bus is not None:
-            event_bus.publish(
-                GameEvent(
-                    event_type="SPELL_TRAP_ACTIVATED",
-                    actor_id=player_id,
-                    payload={
-                        "card_id": card.card_id,
-                        "card_name": card.name,
-                        "card_type": card.card_type,
-                        "card_subtype": subtype,
-                        "target_card_id": target_card_id,
-                        "to_zone": final_zone,
-                        "zone_label": self.format_label(final_zone),
-                    },
-                )
-            )
-        return True
-
-    def __init__(self, event_bus: EventBus | None = None) -> None:
-        self.event_bus = event_bus
-        self.chains = ChainResolver(event_bus=event_bus)
-        self.effects = CardEffectRegistry()
-        self.advanced = AdvancedDuelMechanics()
-
-    def __init__(self, event_bus: EventBus | None = None) -> None:
-        self.event_bus = event_bus
-        self.chains = ChainResolver(event_bus=event_bus)
-        self.effects = CardEffectRegistry()
-        self.advanced = AdvancedDuelMechanics()

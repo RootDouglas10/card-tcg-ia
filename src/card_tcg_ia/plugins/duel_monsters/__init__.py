@@ -1,6 +1,12 @@
 from card_tcg_ia.core.events import EventBus, GameEvent
 from card_tcg_ia.core.models import Card, GameState, PlayerState, Zone
 from card_tcg_ia.plugins.base import TCGPlugin
+from card_tcg_ia.plugins.advanced_mechanics import AdvancedDuelMechanics
+from card_tcg_ia.plugins.chain_engine import ChainResolver
+from card_tcg_ia.plugins.card_effects import CardEffectRegistry
+from card_tcg_ia.plugins.advanced_mechanics import AdvancedDuelMechanics
+from card_tcg_ia.plugins.chain_engine import ChainResolver
+from card_tcg_ia.plugins.card_effects import CardEffectRegistry
 
 SPELL_SUBTYPES = {"normal", "continuous", "equip", "quick_play", "ritual", "field"}
 TRAP_SUBTYPES = {"normal", "continuous", "counter"}
@@ -817,3 +823,15 @@ class DuelMonsterPlugin(TCGPlugin):
                 )
             )
         return True
+
+    def __init__(self, event_bus: EventBus | None = None) -> None:
+        self.event_bus = event_bus
+        self.chains = ChainResolver(event_bus=event_bus)
+        self.effects = CardEffectRegistry()
+        self.advanced = AdvancedDuelMechanics()
+
+    def __init__(self, event_bus: EventBus | None = None) -> None:
+        self.event_bus = event_bus
+        self.chains = ChainResolver(event_bus=event_bus)
+        self.effects = CardEffectRegistry()
+        self.advanced = AdvancedDuelMechanics()

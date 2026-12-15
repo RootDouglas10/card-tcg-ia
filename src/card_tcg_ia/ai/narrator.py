@@ -29,6 +29,7 @@ class AnimeNarrator:
             "CARD_PLAYED",
             "DECK_EMPTY",
             "TURN_ENDED",
+            "DAMAGE_DEALT",
         ):
             self.event_bus.subscribe(event_type, self._handle_event)
 
@@ -89,6 +90,18 @@ class AnimeNarrator:
                 headline="¡SIN CARTAS EN EL MAZO!",
                 body=f"El mazo de {actor} ha quedado vacío; cada decisión ahora pesa como un abismo.",
                 tags=["limite", "dramatico"],
+            )
+
+        if event.event_type == "DAMAGE_DEALT":
+            card_name = payload.get("card_name", "su carta")
+            damage = payload.get("damage", 0)
+            remaining_lp = payload.get("remaining_lp", "?")
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline=f"¡IMPACTO DE {damage} PTS!",
+                body=f"{actor} lanza la ofensiva con {card_name}, infligiendo {damage} de daño. LP restantes del rival: {remaining_lp}.",
+                tags=["combate", "dano"],
             )
 
         return NarrationLine(

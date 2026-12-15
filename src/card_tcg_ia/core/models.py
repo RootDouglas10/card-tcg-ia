@@ -1,14 +1,13 @@
 from typing import Any
 from pydantic import BaseModel, Field
 
-
 class Card(BaseModel):
-    """Representa una carta genérica dentro del motor agnóstico."""
-
     card_id: str
     name: str
     card_type: str = "generic"
-    attributes: dict[str, Any] = Field(default_factory=dict)
+    atk: int = 0
+    defense: int = 0
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class Zone(BaseModel):

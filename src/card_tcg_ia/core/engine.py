@@ -55,20 +55,49 @@ class GameEngine:
         return False
 
     def advance_phase(self, next_phase: str) -> str:
-         previous_phase = self.state.phase
-         self.state.phase = next_phase
-         self.event_bus.publish(
-             GameEvent(
-                 event_type="PHASE_CHANGED",
-                 actor_id=self.state.active_player_id,
-                 payload={
-                     "turn": self.state.turn,
-                     "from_phase": previous_phase,
-                     "to_phase": next_phase,
-                 },
-             )
-         )
-         return self.state.phase
+        previous_phase = self.state.phase
+        self.state.phase = next_phase
+        self.event_bus.publish(
+            GameEvent(
+                event_type="PHASE_CHANGED",
+                actor_id=self.state.active_player_id,
+                payload={
+                    "turn": self.state.turn,
+                    "from_phase": previous_phase,
+                    "to_phase": next_phase,
+                },
+            )
+        )
+        return self.state.phase
+
+    def attack(self, attacker_id: str, card_id: str, defender_id: str, field_zone: str = "field") -> int:
+        attacker_player = self.state.players[attacker_id]
+        defender_player = self.state.players[defender_id]
+
+        field = attacker_player.zones.get(field_zone)
+        card = next((c for c in (field.cards if field else []) if c.card_id == card_id), None)
+        if card is None:
+            return 0
+
+        damage = max(0, int(card.atk))
+        current_lp = int(defender_player.resources.get("lp", 0))
+        new_lp = max(0, current_lp - damage)
+        defender_player.resources["lp"] = new_lp
+
+        self.event_bus.publish(
+            GameEvent(
+                event_type="DAMAGE_DEALT",
+                actor_id=attacker_id,
+                payload={
+                    "target_player_id": defender_id,
+                    "card_id": card.card_id,
+                    "card_name": card.name,
+                    "damage": damage,
+                    "remaining_lp": new_lp,
+                },
+            )
+        )
+        return damage
 
     def end_turn(self, next_player_id: str, first_phase: str = "draw") -> int:
         previous_player = self.state.active_player_id

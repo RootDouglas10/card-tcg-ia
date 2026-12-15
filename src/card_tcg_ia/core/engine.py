@@ -1,4 +1,4 @@
-from card_tcg_ia.core.events import EventBus, GameEvent
+﻿from card_tcg_ia.core.events import EventBus, GameEvent
 from card_tcg_ia.core.models import GameState
 
 
@@ -108,31 +108,27 @@ class GameEngine:
             for idx, c in enumerate(f_zone.cards):
                 if c.card_id == card_to_destroy_id:
                     removed = f_zone.cards.pop(idx)
-                    graveyard = owner.zones.get("graveyard")
-                    if graveyard is not None:
-                        graveyard.cards.append(removed)
-                        st_zone = owner.zones.get("spell_trap_zone")
-                        if st_zone is not None:
-                            kept_st = []
-                            for st_card in st_zone.cards:
-                                if (
-                                    st_card.card_type == "spell"
-                                    and (st_card.card_subtype or "").lower() == "equip"
-                                    and st_card.metadata.get("equipped_to") == card_to_destroy_id
-                                ):
-                                    st_card.metadata.pop("equipped_to", None)
-                                    graveyard.cards.append(removed)
-                                    
-                                else:
-                                    kept_st.append(st_card)
-                            st_zone.cards = kept_st
-
-                            is_token = getattr(removed, "card_type", "").lower() == "token" or bool(
+                    is_token = getattr(removed, "card_type", "").lower() == "token" or bool(
                         getattr(removed, "metadata", {}).get("is_token")
                     )
+                    graveyard = owner.zones.get("graveyard")
                     if graveyard is not None and not is_token:
                         graveyard.cards.append(removed)
-                        
+
+                    st_zone = owner.zones.get("spell_trap_zone")
+                    if st_zone is not None and graveyard is not None:
+                        kept_st = []
+                        for st_card in st_zone.cards:
+                            if (
+                                st_card.card_type == "spell"
+                                and (st_card.card_subtype or "").lower() == "equip"
+                                and st_card.metadata.get("equipped_to") == card_to_destroy_id
+                            ):
+                                st_card.metadata.pop("equipped_to", None)
+                                graveyard.cards.append(st_card)
+                            else:
+                                kept_st.append(st_card)
+                        st_zone.cards = kept_st
                     return removed.name
             return card_to_destroy_id
 
@@ -141,7 +137,6 @@ class GameEngine:
         destroyed_cards: list[str] = []
 
         if target_card is None:
-            # Ataque directo a LP
             damage = max(0, int(attacker_card.atk))
             target_player_id = defender_id
         else:

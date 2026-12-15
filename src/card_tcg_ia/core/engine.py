@@ -54,6 +54,22 @@ class GameEngine:
                 return True
         return False
 
+    def advance_phase(self, next_phase: str) -> str:
+         previous_phase = self.state.phase
+         self.state.phase = next_phase
+         self.event_bus.publish(
+             GameEvent(
+                 event_type="PHASE_CHANGED",
+                 actor_id=self.state.active_player_id,
+                 payload={
+                     "turn": self.state.turn,
+                     "from_phase": previous_phase,
+                     "to_phase": next_phase,
+                 },
+             )
+         )
+         return self.state.phase
+
     def end_turn(self, next_player_id: str, first_phase: str = "draw") -> int:
         previous_player = self.state.active_player_id
         self.event_bus.publish(

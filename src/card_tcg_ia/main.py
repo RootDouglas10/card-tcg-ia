@@ -22,8 +22,10 @@ def main() -> None:
     state.players["p1"].zones["deck"].cards.append(
         Card(card_id="c-01", name="Dragón del Alba", card_type="unit")
     )
+    state.players["p2"].zones["deck"].cards.append(
+        Card(card_id="c-02", name="Sombra de Medianoche", card_type="unit")
+    )
 
-    # Enriquecer eventos del motor con nombres y etiquetas traducidas por el plugin
     def enrich_event(event: GameEvent) -> None:
         if event.actor_id and event.actor_id in state.players:
             event.payload.setdefault("actor_name", state.players[event.actor_id].name)
@@ -38,10 +40,22 @@ def main() -> None:
     engine = GameEngine(state=state, event_bus=bus)
     cli.render_header("SISTEMA DE DUELO MULTI-TCG INICIADO", __version__)
 
+    # Turno 1: Akira (p1)
     engine.draw_card("p1")
+    engine.advance_phase(plugin.next_phase(engine.state.phase))
     suggestion = strategist.suggest_move(engine.state, "p1")
     if suggestion.action_type == "PLAY_CARD" and suggestion.card_id:
         engine.play_card("p1", suggestion.card_id)
+    engine.advance_phase(plugin.next_phase(engine.state.phase))
+    engine.advance_phase(plugin.next_phase(engine.state.phase))
+
+    # Cambio a Turno 2: Kuro (p2)
+    engine.end_turn("p2", first_phase="draw")
+    engine.draw_card("p2")
+    engine.advance_phase(plugin.next_phase(engine.state.phase))
+    p2_suggestion = strategist.suggest_move(engine.state, "p2")
+    if p2_suggestion.action_type == "PLAY_CARD" and p2_suggestion.card_id:
+        engine.play_card("p2", p2_suggestion.card_id)
 
     cli.render_state_summary(engine.state)
     for line in narrator.history:

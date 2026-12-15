@@ -1,6 +1,6 @@
-from abc import ABC, abstractmethod
+﻿from abc import ABC, abstractmethod
 from pydantic import BaseModel, Field
-from card_tcg_ia.core.models import GameState
+from card_tcg_ia.core.models import Card, GameState, PlayerState
 
 
 class MoveSuggestion(BaseModel):
@@ -23,7 +23,7 @@ class BaseStrategist(ABC):
 
 
 class HeuristicStrategist(BaseStrategist):
-    """Estratega heurístico que prioriza jugar mayor ATK en mano, luego atacar y luego robar."""
+    """Estratega heurístico multi-TCG: adapta prioridades tácticas según state.tcg_id."""
 
     def suggest_move(self, state: GameState, player_id: str) -> MoveSuggestion:
         player = state.players.get(player_id)
@@ -35,6 +35,13 @@ class HeuristicStrategist(BaseStrategist):
                 confidence=1.0,
             )
 
+        if state.tcg_id == "pokemon":
+            return self._suggest_pokemon_move(state, player)
+
+        return self._suggest_duel_move(state, player)
+
+    def _suggest_duel_move(self, state: GameState, player: PlayerState) -> MoveSuggestion:
+        player_id = player.player_id
         hand_zone = player.zones.get("hand")
         if hand_zone and hand_zone.cards:
             best_card = max(hand_zone.cards, key=lambda c: c.atk)
@@ -73,4 +80,104 @@ class HeuristicStrategist(BaseStrategist):
             player_id=player_id,
             reason="Sin cartas disponibles para jugar, atacar o robar.",
             confidence=0.9,
+        )
+
+    def _suggest_pokemon_move(self, state: GameState, player: PlayerState) -> MoveSuggestion:
+        player_id = player.player_id
+        hand_cards = player.zones["hand"].cards if "hand" in player.zones else []
+        active_cards = player.zones["active"].cards if "active" in player.zones else []
+        bench_cards = player.zones["bench"].cards if "bench" in player.zones else []
+        in_play: list[Card] = list(active_cards) + list(bench_cards)
+
+        if state.phase == "draw":
+            return MoveSuggestion(
+                action_type="DRAW_CARD",
+                player_id=player_id,
+                reason="Iniciar turno robando carta del mazo.",
+                confidence=0.95,
+            )
+
+        # 1. Asegurar Pokémon Activo si está vacío
+        basics_in_hand = [c for c in hand_cards if c.card_type == "pokemon" and c.card_subtype == "basic"]
+        if not active_cards and basics_in_hand:
+            best_basic = max(basics_in_hand, key=lambda c: int(c.metadata.get("hp", 0)))
+            return MoveSuggestion(
+                action_type="PLAY_BASIC",
+                player_id=player_id,
+                card_id=best_basic.card_id,
+                target_id="active",
+                reason=f"Colocar a '{best_basic.name}' como Pokémon Activo.",
+                confidence=0.95,
+            )
+
+        # 2. Evolucionar si ya pasó el primer turno y hay objetivo válido en mesa
+        if state.turn > 2 and in_play:
+            evos = [c for c in hand_cards if c.card_type == "pokemon" and c.card_subtype in ("stage_1", "stage_2")]
+            for evo in evos:
+                base_expected = str(evo.metadata.get("evolves_from") or "").strip().lower()
+                for target in in_play:
+                    played_t = target.metadata.get("played_turn")
+                    if (
+                        played_t is not None
+                        and int(played_t) < state.turn
+                        and target.name.strip().lower() == base_expected
+                    ):
+                        return MoveSuggestion(
+                            action_type="EVOLVE_POKEMON",
+                            player_id=player_id,
+                            card_id=evo.card_id,
+                            target_id=target.card_id,
+                            reason=f"Evolucionar a '{target.name}' en '{evo.name}'.",
+                            confidence=0.9,
+                        )
+
+        # 3. Adjuntar la Energía del turno (priorizando al Pokémon Activo)
+        energies = [c for c in hand_cards if c.card_type == "energy"]
+        if energies and in_play and int(player.resources.get("energy_attached_turn", 0)) != state.turn:
+            target = active_cards[0] if active_cards else in_play[0]
+            return MoveSuggestion(
+                action_type="ATTACH_ENERGY",
+                player_id=player_id,
+                card_id=energies[0].card_id,
+                target_id=target.card_id,
+                reason=f"Unir '{energies[0].name}' a '{target.name}'.",
+                confidence=0.88,
+            )
+
+        # 4. Poblar Banca si hay espacio
+        if basics_in_hand and len(bench_cards) < 5:
+            b_card = basics_in_hand[0]
+            return MoveSuggestion(
+                action_type="PLAY_BASIC",
+                player_id=player_id,
+                card_id=b_card.card_id,
+                target_id="bench",
+                reason=f"Reforzar la Banca con '{b_card.name}'.",
+                confidence=0.8,
+            )
+
+        # 5. Declarar ataque si no es turno 1 y el Activo tiene energía suficiente
+        if state.turn > 1 and active_cards:
+            atk_mon = active_cards[0]
+            conds = set(atk_mon.metadata.get("special_conditions", []))
+            if "asleep" not in conds and "paralyzed" not in conds:
+                attached_count = len(atk_mon.metadata.get("attached_energies", []))
+                for attack in atk_mon.metadata.get("attacks", []):
+                    req_cost = attack.get("cost") or []
+                    if attached_count >= len(req_cost):
+                        opponent_id = next((pid for pid in state.players if pid != player_id), None)
+                        return MoveSuggestion(
+                            action_type="DECLARE_ATTACK",
+                            player_id=player_id,
+                            card_id=atk_mon.card_id,
+                            target_id=opponent_id,
+                            reason=f"Atacar con '{atk_mon.name}' usando '{attack.get('name', 'Ataque')}'.",
+                            confidence=0.85,
+                        )
+
+        return MoveSuggestion(
+            action_type="END_TURN",
+            player_id=player_id,
+            reason="Sin jugadas adicionales óptimas en este turno.",
+            confidence=0.75,
         )

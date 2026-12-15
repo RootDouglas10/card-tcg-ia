@@ -1,23 +1,33 @@
 ﻿import json
+import re
 from pathlib import Path
 from typing import Any
 
+from card_tcg_ia.plugins.pokemon.catalog import (
+    DeckValidationResult,
+    PokemonCatalogClient,
+    validate_pokemon_deck,
+)
 from card_tcg_ia.plugins.ygo_catalog import YGOCatalogClient
+
+_PTCG_LIVE_SUFFIX_RE = re.compile(r"^(.+?)\s+([A-Z]{2,4}(?:-[A-Z]{2})?)\s+(\d+[A-Za-z]?)$")
 
 
 class PlayerHubService:
-    """Hub unificado de jugador: colección/mazos móviles, catálogo YGO, estadísticas y torneos."""
+    """Hub unificado multi-TCG: colección/mazos (YGO + Pokémon), catálogos, estadísticas y torneos."""
 
     def __init__(
         self,
         hub_dir: str | Path = ".cache/ygo/hub",
         catalog: YGOCatalogClient | None = None,
+        pokemon_catalog: PokemonCatalogClient | None = None,
     ) -> None:
         self.hub_dir = Path(hub_dir)
         self.hub_dir.mkdir(parents=True, exist_ok=True)
         self.profile_file = self.hub_dir / "player_profile.json"
         self.tournaments_file = self.hub_dir / "tournaments.json"
         self.catalog = catalog or YGOCatalogClient()
+        self.pokemon_catalog = pokemon_catalog or PokemonCatalogClient()
         self.data = self._load_profile()
         self.tournaments = self._load_tournaments()
 
@@ -26,7 +36,7 @@ class PlayerHubService:
             "player_id": "duelist_1",
             "username": "Duelista",
             "region": "Nacional",
-            "favorite_platform": "Master Duel / Móvil",
+            "favorite_platform": "Master Duel / Pokémon TCG Live",
             "collection": {},
             "decks": {},
             "match_history": [],
@@ -61,6 +71,7 @@ class PlayerHubService:
         sample = [
             {
                 "tournament_id": "nat-open-2026",
+                "tcg_id": "duel_monsters",
                 "name": "Campeonato Nacional Clasificatorio",
                 "scope": "nacional",
                 "format": "TCG / Master Duel",
@@ -80,10 +91,11 @@ class PlayerHubService:
                 ],
             },
             {
-                "tournament_id": "intl-wcq-2026",
-                "name": "Copa Internacional Regional & Clasificatorias",
+                "tournament_id": "pkmn-league-cup-2026",
+                "tcg_id": "pokemon",
+                "name": "Pokémon League Cup & Regional Qualifier",
                 "scope": "internacional",
-                "format": "TCG / Master Duel",
+                "format": "Standard (H-on)",
                 "status": "programado",
                 "rounds": [],
                 "standings": [],
@@ -113,12 +125,24 @@ class PlayerHubService:
         self._save_profile()
         return self.data
 
-    def add_to_collection(self, card_name: str, qty: int = 1, source: str = "mobile_import") -> dict[str, Any]:
+    def add_to_collection(
+        self,
+        card_name: str,
+        qty: int = 1,
+        source: str = "mobile_import",
+        tcg_id: str = "duel_monsters",
+    ) -> dict[str, Any]:
         key = card_name.strip()
         if not key or qty <= 0:
             return self.data["collection"]
-        current = self.data["collection"].get(key) or {"name": key, "qty": 0, "sources": []}
+        current = self.data["collection"].get(key) or {
+            "name": key,
+            "qty": 0,
+            "tcg_id": tcg_id,
+            "sources": [],
+        }
         current["qty"] = int(current.get("qty", 0)) + int(qty)
+        current.setdefault("tcg_id", tcg_id)
         if source not in current["sources"]:
             current["sources"].append(source)
         self.data["collection"][key] = current
@@ -131,29 +155,53 @@ class PlayerHubService:
         raw_text: str,
         source: str = "mobile_export",
         add_missing_to_collection: bool = True,
+        tcg_id: str = "duel_monsters",
     ) -> dict[str, Any]:
-        """Importa una lista de mazo (ej. '3x Dark Magician' o 'Blue-Eyes White Dragon')."""
+        """Importa listas de mazo tanto de Yu-Gi-Oh! ('3x Dark Magician') como de Pokémon TCG Live ('4 Pikachu ex SVI 57')."""
         entries: list[dict[str, Any]] = []
+        section_headers = {"pokémon:", "pokemon:", "trainer:", "entrenador:", "energy:", "energía:", "total cards:"}
+
         for raw_line in raw_text.splitlines():
             line = raw_line.strip()
             if not line or line.startswith("#") or line.startswith("//"):
                 continue
+            if any(line.lower().startswith(h) for h in section_headers):
+                continue
+
             qty = 1
-            card_name = line
+            rest = line
             parts = line.split(maxsplit=1)
             if len(parts) == 2 and parts[0].lower().endswith("x") and parts[0][:-1].isdigit():
                 qty = max(1, int(parts[0][:-1]))
-                card_name = parts[1].strip()
+                rest = parts[1].strip()
             elif len(parts) == 2 and parts[0].isdigit():
                 qty = max(1, int(parts[0]))
-                card_name = parts[1].strip()
+                rest = parts[1].strip()
 
-            entries.append({"name": card_name, "qty": qty})
+            set_code: str | None = None
+            collector_number: str | None = None
+            card_name = rest
+
+            if tcg_id == "pokemon":
+                match = _PTCG_LIVE_SUFFIX_RE.match(rest)
+                if match:
+                    card_name = match.group(1).strip()
+                    set_code = match.group(2).strip()
+                    collector_number = match.group(3).strip()
+
+            entry: dict[str, Any] = {"name": card_name, "qty": qty}
+            if set_code:
+                entry["set_code"] = set_code
+            if collector_number:
+                entry["number"] = collector_number
+            entries.append(entry)
+
             if add_missing_to_collection:
-                self.add_to_collection(card_name=card_name, qty=qty, source=source)
+                self.add_to_collection(card_name=card_name, qty=qty, source=source, tcg_id=tcg_id)
 
         deck_obj = {
             "name": deck_name.strip() or "Mazo Importado",
+            "tcg_id": tcg_id,
             "source": source,
             "cards": entries,
             "total_cards": sum(e["qty"] for e in entries),
@@ -162,10 +210,18 @@ class PlayerHubService:
         self._save_profile()
         return deck_obj
 
-    def record_match(self, opponent: str, won: bool, tournament_id: str | None = None, notes: str = "") -> dict[str, Any]:
+    def record_match(
+        self,
+        opponent: str,
+        won: bool,
+        tournament_id: str | None = None,
+        notes: str = "",
+        tcg_id: str = "duel_monsters",
+    ) -> dict[str, Any]:
         entry = {
             "opponent": opponent,
             "result": "W" if won else "L",
+            "tcg_id": tcg_id,
             "tournament_id": tournament_id,
             "notes": notes,
         }
@@ -239,8 +295,10 @@ class PlayerHubService:
             for idx, (name, st) in enumerate(ordered, start=1)
         ]
 
-    def get_player_stats(self) -> dict[str, Any]:
+    def get_player_stats(self, tcg_id: str | None = None) -> dict[str, Any]:
         history = self.data.get("match_history", [])
+        if tcg_id:
+            history = [m for m in history if m.get("tcg_id", "duel_monsters") == tcg_id]
         total = len(history)
         wins = sum(1 for m in history if m.get("result") == "W")
         losses = sum(1 for m in history if m.get("result") == "L")
@@ -253,6 +311,7 @@ class PlayerHubService:
             "username": self.data.get("username"),
             "region": self.data.get("region"),
             "favorite_platform": self.data.get("favorite_platform"),
+            "tcg_filter": tcg_id or "all",
             "total_matches": total,
             "wins": wins,
             "losses": losses,
@@ -263,11 +322,39 @@ class PlayerHubService:
         }
 
     def enrich_deck(self, deck_name: str, download_art: bool = False) -> list[dict[str, Any]]:
-        """Cruza las cartas del mazo con YGOPRODeck para obtener stats, sets e imagen."""
+        """Cruza las cartas del mazo con el catálogo correspondiente (YGOPRODeck o Pokémon TCG API)."""
         deck = self.data.get("decks", {}).get(deck_name)
         if not deck:
             return []
+
+        deck_tcg = deck.get("tcg_id", "duel_monsters")
         enriched: list[dict[str, Any]] = []
+
+        if deck_tcg == "pokemon":
+            for entry in deck.get("cards", []):
+                cname = entry.get("name", "")
+                matches = self.pokemon_catalog.search_cards(name=cname, page_size=5)
+                card_obj = matches[0] if matches else None
+                img_path = None
+                if card_obj and download_art:
+                    saved = self.pokemon_catalog.download_card_image(card_obj)
+                    img_path = str(saved) if saved else None
+                enriched.append(
+                    {
+                        "name": cname,
+                        "qty": entry.get("qty", 1),
+                        "tcg_id": "pokemon",
+                        "found_in_catalog": card_obj is not None,
+                        "type": card_obj.card_type if card_obj else "Desconocido",
+                        "subtype": card_obj.card_subtype if card_obj else None,
+                        "hp": card_obj.metadata.get("hp") if card_obj else None,
+                        "regulation_mark": card_obj.metadata.get("regulation_mark") if card_obj else None,
+                        "image_url": (card_obj.metadata.get("images") or {}).get("small") if card_obj else None,
+                        "local_image": img_path,
+                    }
+                )
+            return enriched
+
         for entry in deck.get("cards", []):
             cname = entry.get("name", "")
             matches = self.catalog.search_cards(name=cname)
@@ -282,6 +369,7 @@ class PlayerHubService:
                 {
                     "name": cname,
                     "qty": entry.get("qty", 1),
+                    "tcg_id": "duel_monsters",
                     "found_in_catalog": raw_card is not None,
                     "type": raw_card.get("type") if raw_card else "Desconocido",
                     "atk": raw_card.get("atk") if raw_card else None,
@@ -293,8 +381,23 @@ class PlayerHubService:
             )
         return enriched
 
+    def validate_hub_pokemon_deck(self, deck_name: str, format_name: str = "standard") -> DeckValidationResult | None:
+        """Expande un mazo Pokémon guardado en el Hub usando el catálogo y valida sus 60 cartas."""
+        deck = self.data.get("decks", {}).get(deck_name)
+        if not deck or deck.get("tcg_id") != "pokemon":
+            return None
+        expanded_cards = []
+        for entry in deck.get("cards", []):
+            cname = entry.get("name", "")
+            qty = int(entry.get("qty", 1))
+            matches = self.pokemon_catalog.search_cards(name=cname, page_size=1)
+            if matches:
+                for _ in range(qty):
+                    expanded_cards.append(matches[0].model_copy(deep=True))
+        return validate_pokemon_deck(expanded_cards, format_name=format_name)
+
     def build_unified_overview(self, sync_db: bool = True) -> dict[str, Any]:
-        """Devuelve en una sola estructura perfil, estadísticas, mazos, catálogo y torneos."""
+        """Devuelve en una sola estructura perfil, estadísticas, mazos, catálogos y torneos."""
         db_status = self.catalog.sync_if_updated() if sync_db else {"updated": False}
         return {
             "db_status": db_status,

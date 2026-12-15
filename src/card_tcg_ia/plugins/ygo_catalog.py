@@ -24,6 +24,7 @@ class YGOCatalogClient:
         self.cache_dir = Path(cache_dir)
         self.api_cache_dir = self.cache_dir / "api"
         self.images_dir = self.cache_dir / "images"
+        self.version_file = self.cache_dir / "db_version.json"
         self.api_cache_dir.mkdir(parents=True, exist_ok=True)
         self.images_dir.mkdir(parents=True, exist_ok=True)
         self.ttl_seconds = ttl_seconds
@@ -34,13 +35,19 @@ class YGOCatalogClient:
         digest = hashlib.sha256(url.encode("utf-8")).hexdigest()
         return self.api_cache_dir / f"{digest}.json"
 
-    def _fetch_json(self, endpoint: str, params: dict[str, Any] | None = None, force_refresh: bool = False) -> Any:
+    def _fetch_json(
+        self,
+        endpoint: str,
+        params: dict[str, Any] | None = None,
+        force_refresh: bool = False,
+        bypass_cache: bool = False,
+    ) -> Any:
         clean_params = {k: v for k, v in (params or {}).items() if v is not None and v != ""}
         query_str = f"?{urlencode(clean_params)}" if clean_params else ""
         url = f"{self.base_url}/{endpoint.lstrip('/')}{query_str}"
         cache_file = self._cache_path_for_url(url)
 
-        if not force_refresh and cache_file.exists():
+        if not force_refresh and not bypass_cache and cache_file.exists():
             age = time.time() - cache_file.stat().st_mtime
             if age <= self.ttl_seconds:
                 return json.loads(cache_file.read_text(encoding="utf-8"))
@@ -50,8 +57,51 @@ class YGOCatalogClient:
             raw_text = resp.read().decode("utf-8")
 
         parsed = json.loads(raw_text)
-        cache_file.write_text(json.dumps(parsed, ensure_ascii=False), encoding="utf-8")
+        if not bypass_cache:
+            cache_file.write_text(json.dumps(parsed, ensure_ascii=False), encoding="utf-8")
         return parsed
+
+    def clear_api_cache(self) -> int:
+        """Elimina archivos cacheados de respuestas JSON para forzar lectura fresca."""
+        removed = 0
+        for item in self.api_cache_dir.glob("*.json"):
+            item.unlink(missing_ok=True)
+            removed += 1
+        return removed
+
+    def check_db_version(self) -> dict[str, Any]:
+        """Consulta checkDBVer.php y guarda la última versión conocida en disco."""
+        data = self._fetch_json("checkDBVer.php", bypass_cache=True)
+        entry = data[0] if isinstance(data, list) and data and isinstance(data[0], dict) else {}
+        version_info = {
+            "database_version": str(entry.get("database_version", "")),
+            "last_update": str(entry.get("last_update", "")),
+            "checked_at": time.time(),
+        }
+        self.version_file.write_text(json.dumps(version_info, ensure_ascii=False), encoding="utf-8")
+        return version_info
+
+    def sync_if_updated(self) -> dict[str, Any]:
+        """Comprueba si cambió la versión de la base de datos y limpia la caché si hubo cambios."""
+        previous_version = ""
+        if self.version_file.exists():
+            try:
+                saved = json.loads(self.version_file.read_text(encoding="utf-8"))
+                previous_version = str(saved.get("database_version", ""))
+            except Exception:
+                previous_version = ""
+
+        current_info = self.check_db_version()
+        current_version = current_info.get("database_version", "")
+        updated = bool(current_version and previous_version and current_version != previous_version)
+        cleared_files = self.clear_api_cache() if updated else 0
+        return {
+            "updated": updated,
+            "previous_version": previous_version,
+            "current_version": current_version,
+            "last_update": current_info.get("last_update", ""),
+            "cleared_cache_files": cleared_files,
+        }
 
     def list_sets(self, force_refresh: bool = False) -> list[dict[str, Any]]:
         """Devuelve todas las expansiones, mazos y ediciones disponibles."""

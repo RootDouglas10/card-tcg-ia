@@ -30,6 +30,14 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _advance_until_battle(engine: GameEngine, plugin: TCGPlugin) -> None:
+    """Avanza fases hasta llegar a batalla (o 'end' si el plugin no usa fase de batalla)."""
+    visited: set[str] = set()
+    while engine.state.phase not in ("battle", "combat", "end") and engine.state.phase not in visited:
+        visited.add(engine.state.phase)
+        engine.advance_phase(plugin.next_phase(engine.state.phase))
+
+
 def main() -> None:
     args = parse_args()
     cli = DuelCLI(console=console)
@@ -52,6 +60,8 @@ def main() -> None:
             event.payload.setdefault("zone_label", plugin.format_label(str(event.payload["to_zone"])))
         if "to_phase" in event.payload:
             event.payload.setdefault("phase_label", plugin.format_label(str(event.payload["to_phase"])))
+        if "phase" in event.payload:
+            event.payload.setdefault("phase_label", plugin.format_label(str(event.payload["phase"])))
 
     for ev_type in (
         "TURN_STARTED",
@@ -68,13 +78,17 @@ def main() -> None:
     engine = GameEngine(state=state, event_bus=bus)
     cli.render_header("SISTEMA DE DUELO MULTI-TCG INICIADO", __version__)
 
-    # Turno 1: Akira (p1) roba, juega y ataca
+    # Turno 1: Akira (p1) roba, juega carta y ataca en fase de batalla
     engine.draw_card("p1")
     engine.advance_phase(plugin.next_phase(engine.state.phase))
     suggestion = strategist.suggest_move(engine.state, "p1")
     if suggestion.action_type == "PLAY_CARD" and suggestion.card_id:
         engine.play_card("p1", suggestion.card_id)
+
+    _advance_until_battle(engine, plugin)
+    if engine.state.phase in ("battle", "combat") and suggestion.card_id:
         engine.attack("p1", suggestion.card_id, "p2")
+
     while engine.state.phase != "end":
         engine.advance_phase(plugin.next_phase(engine.state.phase))
 

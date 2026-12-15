@@ -121,10 +121,18 @@ class GameEngine:
                                     and st_card.metadata.get("equipped_to") == card_to_destroy_id
                                 ):
                                     st_card.metadata.pop("equipped_to", None)
-                                    graveyard.cards.append(st_card)
+                                    graveyard.cards.append(removed)
+                                    
                                 else:
                                     kept_st.append(st_card)
                             st_zone.cards = kept_st
+
+                            is_token = getattr(removed, "card_type", "").lower() == "token" or bool(
+                        getattr(removed, "metadata", {}).get("is_token")
+                    )
+                    if graveyard is not None and not is_token:
+                        graveyard.cards.append(removed)
+                        
                     return removed.name
             return card_to_destroy_id
 

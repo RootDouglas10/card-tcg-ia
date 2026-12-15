@@ -46,6 +46,8 @@ class AnimeNarrator:
             "MONSTER_SUMMONED",
             "CARD_SET",
             "SPELL_TRAP_ACTIVATED",
+            "TOKEN_CREATED",
+            "EGYPTIAN_GOD_EFFECT",
         ):
             self.event_bus.subscribe(event_type, self._handle_event)
 
@@ -66,6 +68,28 @@ class AnimeNarrator:
                 headline="¡DUELO DECIDIDO!",
                 body=f"Los LP de {loser_id} llegan a 0. ¡{winner_id} se alza con la victoria!",
                 tags=["fin", "victoria"],
+            )
+
+        if event.event_type == "TOKEN_CREATED":
+            card_name = payload.get("card_name", "una Ficha")
+            position = payload.get("position", "ATK")
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline="¡FICHA INVOCADA!",
+                body=f"{actor} materializa {card_name} en posición {position}.",
+                tags=["token", "ficha"],
+            )
+
+        if event.event_type == "EGYPTIAN_GOD_EFFECT":
+            card_name = payload.get("card_name", "un Dios Egipcio")
+            effect = payload.get("effect", "divine_power")
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline="¡PODER DIVINO EGIPCIO!",
+                body=f"El cielo resuena: {card_name} desata {effect} sobre el duelo.",
+                tags=["dios_egipcio", "divino"],
             )
 
         if event.event_type == "CARD_SET":

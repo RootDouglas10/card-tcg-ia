@@ -94,13 +94,22 @@ class AnimeNarrator:
 
         if event.event_type == "DAMAGE_DEALT":
             card_name = payload.get("card_name", "su carta")
+            defender_card_name = payload.get("defender_card_name")
+            destroyed_cards = payload.get("destroyed_cards") or []
             damage = payload.get("damage", 0)
             remaining_lp = payload.get("remaining_lp", "?")
+
+            extra = ""
+            if destroyed_cards:
+                extra = f" Cartas destruidas: {', '.join(destroyed_cards)}."
+            elif defender_card_name:
+                extra = f" Enfrentó a {defender_card_name}."
+
             return NarrationLine(
                 event_type=event.event_type,
                 style=self.style,
                 headline=f"¡IMPACTO DE {damage} PTS!",
-                body=f"{actor} lanza la ofensiva con {card_name}, infligiendo {damage} de daño. LP restantes del rival: {remaining_lp}.",
+                body=f"{actor} ataca con {card_name}, causando {damage} de daño.{extra} LP restantes: {remaining_lp}.",
                 tags=["combate", "dano"],
             )
 

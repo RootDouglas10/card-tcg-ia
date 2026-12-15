@@ -70,28 +70,88 @@ class GameEngine:
         )
         return self.state.phase
 
-    def attack(self, attacker_id: str, card_id: str, defender_id: str, field_zone: str = "field") -> int:
+    def attack(
+        self,
+        attacker_id: str,
+        card_id: str,
+        defender_id: str,
+        defender_card_id: str | None = None,
+        field_zone: str = "field",
+    ) -> int:
         attacker_player = self.state.players[attacker_id]
         defender_player = self.state.players[defender_id]
 
-        field = attacker_player.zones.get(field_zone)
-        card = next((c for c in (field.cards if field else []) if c.card_id == card_id), None)
-        if card is None:
+        attacker_field = attacker_player.zones.get(field_zone)
+        attacker_card = next(
+            (c for c in (attacker_field.cards if attacker_field else []) if c.card_id == card_id),
+            None,
+        )
+        if attacker_card is None or attacker_field is None:
             return 0
 
-        damage = max(0, int(card.atk))
-        current_lp = int(defender_player.resources.get("lp", 0))
+        defender_field = defender_player.zones.get(field_zone)
+        defender_cards = defender_field.cards if defender_field else []
+
+        target_card = None
+        if defender_card_id:
+            target_card = next((c for c in defender_cards if c.card_id == defender_card_id), None)
+        elif defender_cards:
+            target_card = defender_cards[0]
+
+        def _destroy_card(owner_player_id: str, card_to_destroy_id: str) -> str:
+            owner = self.state.players[owner_player_id]
+            f_zone = owner.zones.get(field_zone)
+            if not f_zone:
+                return card_to_destroy_id
+            for idx, c in enumerate(f_zone.cards):
+                if c.card_id == card_to_destroy_id:
+                    removed = f_zone.cards.pop(idx)
+                    graveyard = owner.zones.get("graveyard")
+                    if graveyard is not None:
+                        graveyard.cards.append(removed)
+                    return removed.name
+            return card_to_destroy_id
+
+        damage = 0
+        target_player_id = defender_id
+        destroyed_cards: list[str] = []
+
+        if target_card is None:
+            # Ataque directo a LP
+            damage = max(0, int(attacker_card.atk))
+            target_player_id = defender_id
+        else:
+            atk_val = int(attacker_card.atk)
+            def_val = int(target_card.atk)
+            if atk_val > def_val:
+                destroyed_cards.append(_destroy_card(defender_id, target_card.card_id))
+                damage = atk_val - def_val
+                target_player_id = defender_id
+            elif atk_val < def_val:
+                destroyed_cards.append(_destroy_card(attacker_id, attacker_card.card_id))
+                damage = def_val - atk_val
+                target_player_id = attacker_id
+            else:
+                destroyed_cards.append(_destroy_card(defender_id, target_card.card_id))
+                destroyed_cards.append(_destroy_card(attacker_id, attacker_card.card_id))
+                damage = 0
+                target_player_id = defender_id
+
+        target_player = self.state.players[target_player_id]
+        current_lp = int(target_player.resources.get("lp", 0))
         new_lp = max(0, current_lp - damage)
-        defender_player.resources["lp"] = new_lp
+        target_player.resources["lp"] = new_lp
 
         self.event_bus.publish(
             GameEvent(
                 event_type="DAMAGE_DEALT",
                 actor_id=attacker_id,
                 payload={
-                    "target_player_id": defender_id,
-                    "card_id": card.card_id,
-                    "card_name": card.name,
+                    "target_player_id": target_player_id,
+                    "card_id": attacker_card.card_id,
+                    "card_name": attacker_card.name,
+                    "defender_card_name": target_card.name if target_card else None,
+                    "destroyed_cards": destroyed_cards,
                     "damage": damage,
                     "remaining_lp": new_lp,
                 },

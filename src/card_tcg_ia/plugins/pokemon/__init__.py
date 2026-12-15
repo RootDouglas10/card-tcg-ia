@@ -2,6 +2,17 @@
 from card_tcg_ia.core.events import EventBus, GameEvent
 from card_tcg_ia.core.models import Card, GameState, PlayerState, Zone
 from card_tcg_ia.plugins.base import TCGPlugin
+from card_tcg_ia.plugins.pokemon.trainers_and_mechanics import (
+    TRAINER_SUBTYPES,
+    apply_special_condition,
+    clear_all_stadiums,
+    effective_attack_bonus,
+    effective_max_hp,
+    effective_retreat_cost,
+    get_active_stadium,
+    resolve_trainer_effect,
+    toss_coin,
+)
 
 POKEMON_TYPES = {
     "grass",
@@ -20,7 +31,7 @@ SPECIAL_CONDITIONS = {"poisoned", "burned", "asleep", "paralyzed", "confused"}
 
 
 class PokemonTCGPlugin(TCGPlugin):
-    """Perfil estándar de Pokémon TCG: zonas, preparación, energías, evolución, combate y premios."""
+    """Perfil estándar de Pokémon TCG: zonas, preparación, energías, evolución, entrenadores, habilidades y combate."""
 
     tcg_id = "pokemon"
     display_name = "Pokémon TCG"
@@ -70,26 +81,26 @@ class PokemonTCGPlugin(TCGPlugin):
         p1_name: str = "Entrenador 1",
         p2_name: str = "Rival IA",
     ) -> GameState:
-        p1 = PlayerState(
-            player_id="p1",
-            name=p1_name,
-            resources={
+        def _base_resources() -> dict[str, int | float]:
+            return {
                 "prizes_remaining": self.prize_count,
                 "energy_attached_turn": 0,
                 "retreated_turn": 0,
+                "supporter_played_turn": 0,
+                "stadium_played_turn": 0,
                 "mulligans": 0,
-            },
+            }
+
+        p1 = PlayerState(
+            player_id="p1",
+            name=p1_name,
+            resources=_base_resources(),
             zones=self._build_zones(),
         )
         p2 = PlayerState(
             player_id="p2",
             name=p2_name,
-            resources={
-                "prizes_remaining": self.prize_count,
-                "energy_attached_turn": 0,
-                "retreated_turn": 0,
-                "mulligans": 0,
-            },
+            resources=_base_resources(),
             zones=self._build_zones(),
         )
         return GameState(
@@ -111,7 +122,7 @@ class PokemonTCGPlugin(TCGPlugin):
         return self._LABELS.get(key, key)
 
     # -------------------------------------------------------------------------
-    # Utilidades de cartas Pokémon y Energía
+    # Constructores de cartas Pokémon, Energía y Entrenador
     # -------------------------------------------------------------------------
     @staticmethod
     def make_pokemon_card(
@@ -122,9 +133,12 @@ class PokemonTCGPlugin(TCGPlugin):
         stage: str = "basic",
         evolves_from: str | None = None,
         attacks: list[dict[str, Any]] | None = None,
+        abilities: list[dict[str, Any]] | None = None,
         weakness: str | None = None,
         resistance: str | None = None,
         retreat_cost: int = 1,
+        prize_value: int = 1,
+        rule_box: str | None = None,
     ) -> Card:
         ptype = pokemon_type.lower() if pokemon_type.lower() in POKEMON_TYPES else "colorless"
         return Card(
@@ -138,12 +152,17 @@ class PokemonTCGPlugin(TCGPlugin):
                 "pokemon_type": ptype,
                 "evolves_from": evolves_from,
                 "attacks": list(attacks or []),
+                "abilities": list(abilities or []),
                 "weakness": weakness.lower() if weakness else None,
                 "resistance": resistance.lower() if resistance else None,
                 "retreat_cost": max(0, int(retreat_cost)),
+                "prize_value": max(1, min(3, int(prize_value))),
+                "rule_box": rule_box,
                 "attached_energies": [],
+                "attached_tool": None,
                 "special_conditions": [],
                 "played_turn": None,
+                "ability_used_turn": 0,
             },
         )
 
@@ -156,6 +175,28 @@ class PokemonTCGPlugin(TCGPlugin):
             card_type="energy",
             card_subtype="basic",
             metadata={"energy_type": etype},
+        )
+
+    @staticmethod
+    def make_trainer_card(
+        card_id: str,
+        name: str,
+        trainer_subtype: str = "item",
+        effect: str = "none",
+        amount: int = 0,
+        **extra_metadata: Any,
+    ) -> Card:
+        subtype = trainer_subtype.lower()
+        if subtype not in TRAINER_SUBTYPES:
+            raise ValueError(f"Subtipo de Entrenador inválido: {trainer_subtype}")
+        meta: dict[str, Any] = {"effect": effect, "amount": int(amount)}
+        meta.update(extra_metadata)
+        return Card(
+            card_id=card_id,
+            name=name,
+            card_type="trainer",
+            card_subtype=subtype,
+            metadata=meta,
         )
 
     def has_basic_pokemon_in_hand(self, player: PlayerState) -> bool:
@@ -174,7 +215,6 @@ class PokemonTCGPlugin(TCGPlugin):
         hand_size: int = 7,
         event_bus: EventBus | None = None,
     ) -> bool:
-        """Roba mano inicial; si no hay Básico registra mulligan. Si es válida, aparta Premios."""
         player = state.players.get(player_id)
         if player is None:
             return False
@@ -219,7 +259,6 @@ class PokemonTCGPlugin(TCGPlugin):
         player_id: str,
         event_bus: EventBus | None = None,
     ) -> str | None:
-        """Robo de inicio de turno. Si el mazo está vacío, el jugador pierde por deck-out."""
         player = state.players.get(player_id)
         if player is None:
             return None
@@ -246,7 +285,7 @@ class PokemonTCGPlugin(TCGPlugin):
         return drawn.card_id
 
     # -------------------------------------------------------------------------
-    # Acciones de Fase Principal: Jugar Básico, Evolucionar, Energía y Retirada
+    # Acciones de Fase Principal: Básicos, Evolución, Energía, Entrenadores, Habilidades y Retirada
     # -------------------------------------------------------------------------
     def play_basic_pokemon(
         self,
@@ -256,7 +295,6 @@ class PokemonTCGPlugin(TCGPlugin):
         to_zone: str | None = None,
         event_bus: EventBus | None = None,
     ) -> bool:
-        """Coloca un Pokémon Básico desde la mano en Activo (si está vacío) o en la Banca (máx 5)."""
         if state.phase != "main":
             return False
         player = state.players.get(player_id)
@@ -306,7 +344,6 @@ class PokemonTCGPlugin(TCGPlugin):
         target_pokemon_id: str,
         event_bus: EventBus | None = None,
     ) -> bool:
-        """Adjunta 1 carta de Energía desde la mano a un Pokémon en juego (límite 1 por turno)."""
         if state.phase != "main" or state.active_player_id != player_id:
             return False
         player = state.players.get(player_id)
@@ -342,6 +379,167 @@ class PokemonTCGPlugin(TCGPlugin):
         )
         return True
 
+    def play_trainer(
+        self,
+        state: GameState,
+        player_id: str,
+        trainer_card_id: str,
+        target_pokemon_id: str | None = None,
+        target_player_id: str | None = None,
+        event_bus: EventBus | None = None,
+    ) -> bool:
+        """Juega una carta de Entrenador (item, supporter, stadium o tool) respetando límites oficiales."""
+        if state.phase != "main" or state.active_player_id != player_id:
+            return False
+        player = state.players.get(player_id)
+        if player is None:
+            return False
+        hand = player.zones["hand"]
+
+        idx = next((i for i, c in enumerate(hand.cards) if c.card_id == trainer_card_id), None)
+        if idx is None:
+            return False
+        card = hand.cards[idx]
+        if card.card_type != "trainer":
+            return False
+
+        subtype = (card.card_subtype or "item").lower()
+        if subtype not in TRAINER_SUBTYPES:
+            return False
+
+        # Reglas de Partidario (Supporter): máx 1 por turno y prohibido en turno 1 global
+        if subtype == "supporter":
+            if state.turn == 1:
+                return False
+            if int(player.resources.get("supporter_played_turn", 0)) == state.turn:
+                return False
+
+        # Reglas de Estadio (Stadium): máx 1 por turno y no duplicar nombre del estadio activo
+        if subtype == "stadium":
+            if int(player.resources.get("stadium_played_turn", 0)) == state.turn:
+                return False
+            current_stadium = get_active_stadium(state)
+            if current_stadium is not None and current_stadium.name.strip().lower() == card.name.strip().lower():
+                return False
+
+            hand.cards.pop(idx)
+            clear_all_stadiums(state)
+            player.zones["stadium"].cards.append(card)
+            player.resources["stadium_played_turn"] = state.turn
+            self._emit(
+                event_bus,
+                "TRAINER_PLAYED",
+                player_id,
+                {"card_id": card.card_id, "card_name": card.name, "subtype": "stadium"},
+            )
+            return True
+
+        # Reglas de Herramienta Pokémon (Tool): se adjunta a un Pokémon propio sin herramienta previa
+        if subtype == "tool":
+            if not target_pokemon_id:
+                return False
+            target_mon = self._find_in_play_pokemon(player, target_pokemon_id)
+            if target_mon is None or target_mon.metadata.get("attached_tool") is not None:
+                return False
+
+            hand.cards.pop(idx)
+            target_mon.metadata["attached_tool"] = card.model_dump()
+            self._emit(
+                event_bus,
+                "TOOL_ATTACHED",
+                player_id,
+                {
+                    "tool_id": card.card_id,
+                    "tool_name": card.name,
+                    "target_pokemon_id": target_mon.card_id,
+                    "target_pokemon_name": target_mon.name,
+                },
+            )
+            return True
+
+        # Item o Supporter: retiramos la carta de la mano antes de resolver (ej. Investigación de Profesores)
+        rival_id = target_player_id or next((pid for pid in state.players if pid != player_id), "")
+        rival = state.players.get(rival_id)
+        played_card = hand.cards.pop(idx)
+        outcome = resolve_trainer_effect(
+            state=state,
+            player=player,
+            card=played_card,
+            target_pokemon_id=target_pokemon_id,
+            rival_player=rival,
+        )
+        if outcome is None:
+            hand.cards.insert(idx, played_card)
+            return False
+
+        player.zones["discard"].cards.append(played_card)
+        if subtype == "supporter":
+            player.resources["supporter_played_turn"] = state.turn
+
+        self._emit(
+            event_bus,
+            "TRAINER_PLAYED",
+            player_id,
+            {
+                "card_id": played_card.card_id,
+                "card_name": played_card.name,
+                "subtype": subtype,
+                "outcome": outcome,
+            },
+        )
+        return True
+
+    def use_ability(
+        self,
+        state: GameState,
+        player_id: str,
+        pokemon_id: str,
+        ability_index: int = 0,
+        event_bus: EventBus | None = None,
+    ) -> bool:
+        """Activa una Habilidad de un Pokémon en juego (1 vez por turno por instancia)."""
+        if state.phase != "main" or state.active_player_id != player_id:
+            return False
+        player = state.players.get(player_id)
+        if player is None:
+            return False
+        mon = self._find_in_play_pokemon(player, pokemon_id)
+        if mon is None:
+            return False
+        if int(mon.metadata.get("ability_used_turn", 0)) == state.turn:
+            return False
+
+        abilities: list[dict[str, Any]] = mon.metadata.get("abilities", [])
+        if ability_index < 0 or ability_index >= len(abilities):
+            return False
+
+        ability = abilities[ability_index]
+        effect = str(ability.get("effect", "none")).lower()
+        amount = int(ability.get("amount", 0))
+
+        if effect == "draw":
+            deck = player.zones["deck"]
+            for _ in range(max(0, amount)):
+                if not deck.cards:
+                    break
+                player.zones["hand"].cards.append(deck.cards.pop(0))
+        elif effect == "heal_self":
+            mon.metadata["damage"] = max(0, int(mon.metadata.get("damage", 0)) - max(0, amount))
+
+        mon.metadata["ability_used_turn"] = state.turn
+        self._emit(
+            event_bus,
+            "ABILITY_USED",
+            player_id,
+            {
+                "pokemon_id": mon.card_id,
+                "pokemon_name": mon.name,
+                "ability_name": ability.get("name", "Habilidad"),
+                "effect": effect,
+            },
+        )
+        return True
+
     def evolve_pokemon(
         self,
         state: GameState,
@@ -350,11 +548,9 @@ class PokemonTCGPlugin(TCGPlugin):
         target_pokemon_id: str,
         event_bus: EventBus | None = None,
     ) -> bool:
-        """Evoluciona un Pokémon en juego si coincide evolves_from, no es turno 1 y lleva >=1 turno en juego."""
         if state.phase != "main" or state.active_player_id != player_id:
             return False
         if state.turn <= 2:
-            # En reglas estándar ningún jugador evoluciona en su primer turno (turnos 1 y 2 globales)
             return False
 
         player = state.players.get(player_id)
@@ -382,13 +578,14 @@ class PokemonTCGPlugin(TCGPlugin):
         if expected_base != base_pokemon.name.strip().lower():
             return False
 
-        # Heredar daño, energías adjuntas y guardar pre-evolución; limpiar condiciones especiales
         hand.cards.pop(evo_idx)
         evo_card.metadata["damage"] = int(base_pokemon.metadata.get("damage", 0))
         evo_card.metadata["attached_energies"] = list(base_pokemon.metadata.get("attached_energies", []))
+        evo_card.metadata["attached_tool"] = base_pokemon.metadata.get("attached_tool")
         prev_stack = list(base_pokemon.metadata.get("evolution_stack", []))
         base_copy = base_pokemon.model_dump()
         base_copy["metadata"]["attached_energies"] = []
+        base_copy["metadata"]["attached_tool"] = None
         prev_stack.append(base_copy)
         evo_card.metadata["evolution_stack"] = prev_stack
         evo_card.metadata["special_conditions"] = []
@@ -416,7 +613,6 @@ class PokemonTCGPlugin(TCGPlugin):
         bench_pokemon_id: str,
         event_bus: EventBus | None = None,
     ) -> bool:
-        """Retira al Pokémon Activo pagando su coste de energía e intercambiándolo con uno de la Banca."""
         if state.phase != "main" or state.active_player_id != player_id:
             return False
         player = state.players.get(player_id)
@@ -440,7 +636,7 @@ class PokemonTCGPlugin(TCGPlugin):
         if b_idx is None:
             return False
 
-        cost = int(active_mon.metadata.get("retreat_cost", 0))
+        cost = effective_retreat_cost(active_mon)
         attached: list[dict[str, Any]] = list(active_mon.metadata.get("attached_energies", []))
         if len(attached) < cost:
             return False
@@ -450,7 +646,6 @@ class PokemonTCGPlugin(TCGPlugin):
         for e_data in paid:
             discard_zone.cards.append(Card(**e_data))
 
-        # Ir a la banca limpia condiciones especiales
         active_mon.metadata["special_conditions"] = []
         promoted = bench_zone.cards.pop(b_idx)
         active_zone.cards[0] = promoted
@@ -470,10 +665,9 @@ class PokemonTCGPlugin(TCGPlugin):
         return True
 
     # -------------------------------------------------------------------------
-    # Combate, Costes de Energía, Debilidad/Resistencia, KO y Premios
+    # Combate, Condiciones Especiales, KO y Premios Múltiples (Rule Box)
     # -------------------------------------------------------------------------
     def has_sufficient_energy(self, pokemon: Card, cost: list[str]) -> bool:
-        """Verifica si las energías adjuntas cubren tipos específicos y luego Colorless."""
         attached = [
             str(e.get("metadata", {}).get("energy_type", "colorless")).lower()
             for e in pokemon.metadata.get("attached_energies", [])
@@ -499,14 +693,13 @@ class PokemonTCGPlugin(TCGPlugin):
         attacker_player_id: str,
         defender_player_id: str,
         attack_index: int = 0,
+        coin_flip: bool | None = None,
         event_bus: EventBus | None = None,
     ) -> int:
-        """Ejecuta el ataque del Pokémon Activo, aplica Debilidad/Resistencia, verifica KO y Premios."""
         if state.active_player_id != attacker_player_id:
             return 0
         if state.phase not in ("main", "attack"):
             return 0
-        # Regla estándar: el jugador que inicia la partida no puede atacar en el turno 1
         if state.turn == 1:
             return 0
 
@@ -535,7 +728,25 @@ class PokemonTCGPlugin(TCGPlugin):
             return 0
 
         state.phase = "attack"
+
+        # Chequeo de Confusión: si sale cruz (False), el atacante recibe 30 de daño y el ataque falla
+        if "confused" in conditions:
+            heads = toss_coin(coin_flip)
+            if not heads:
+                atk_mon.metadata["damage"] = int(atk_mon.metadata.get("damage", 0)) + 30
+                self._emit(
+                    event_bus,
+                    "CONFUSION_SELF_DAMAGE",
+                    attacker_player_id,
+                    {"pokemon": atk_mon.name, "damage": 30},
+                )
+                self._check_knockout(state, attacker_player_id, defender_player_id, event_bus=event_bus)
+                return 0
+
         base_damage = max(0, int(attack_info.get("damage", 0)))
+        if base_damage > 0:
+            base_damage += effective_attack_bonus(atk_mon, state)
+
         atk_type = str(atk_mon.metadata.get("pokemon_type", "colorless")).lower()
         def_weakness = def_mon.metadata.get("weakness")
         def_resistance = def_mon.metadata.get("resistance")
@@ -549,9 +760,7 @@ class PokemonTCGPlugin(TCGPlugin):
 
         inflict_condition = attack_info.get("inflict_condition")
         if inflict_condition and str(inflict_condition).lower() in SPECIAL_CONDITIONS:
-            conds = set(def_mon.metadata.get("special_conditions", []))
-            conds.add(str(inflict_condition).lower())
-            def_mon.metadata["special_conditions"] = sorted(conds)
+            apply_special_condition(def_mon, str(inflict_condition).lower(), state.turn)
 
         def_mon.metadata["damage"] = int(def_mon.metadata.get("damage", 0)) + final_damage
 
@@ -574,35 +783,58 @@ class PokemonTCGPlugin(TCGPlugin):
     def apply_pokemon_checkup(
         self,
         state: GameState,
+        coin_flip: bool | None = None,
         event_bus: EventBus | None = None,
     ) -> None:
-        """Chequeo Pokémon entre turnos: aplica daño por Veneno (10) y Quemadura (20)."""
+        """Chequeo Pokémon entre turnos: Veneno, Quemadura (+moneda), Dormido (+moneda) y Parálisis."""
+        ending_player_id = state.active_player_id
         state.phase = "end"
         player_ids = list(state.players.keys())
+
         for pid in player_ids:
             player = state.players[pid]
             if not player.zones["active"].cards:
                 continue
             active_mon = player.zones["active"].cards[0]
             conds = set(active_mon.metadata.get("special_conditions", []))
+            if not conds:
+                continue
+
             extra_dmg = 0
             if "poisoned" in conds:
                 extra_dmg += 10
             if "burned" in conds:
                 extra_dmg += 20
+                if toss_coin(coin_flip):
+                    conds.discard("burned")
+
+            if "asleep" in conds and toss_coin(coin_flip):
+                conds.discard("asleep")
+
+            if "paralyzed" in conds and pid == ending_player_id:
+                paralyzed_turn = int(active_mon.metadata.get("paralyzed_turn", state.turn))
+                if state.turn > paralyzed_turn:
+                    conds.discard("paralyzed")
+
+            active_mon.metadata["special_conditions"] = sorted(conds)
+
             if extra_dmg > 0:
                 active_mon.metadata["damage"] = int(active_mon.metadata.get("damage", 0)) + extra_dmg
                 self._emit(
                     event_bus,
                     "SPECIAL_CONDITION_DAMAGE",
                     pid,
-                    {"pokemon": active_mon.name, "damage": extra_dmg, "conditions": sorted(conds)},
+                    {
+                        "pokemon": active_mon.name,
+                        "damage": extra_dmg,
+                        "remaining_conditions": sorted(conds),
+                    },
                 )
                 rival_id = next((other for other in player_ids if other != pid), pid)
                 self._check_knockout(state, pid, rival_id, event_bus=event_bus)
 
     # -------------------------------------------------------------------------
-    # Métodos internos de soporte: búsqueda, KO, premios y victoria
+    # Soporte interno: búsqueda, KO, descarte de herramientas y premios múltiples
     # -------------------------------------------------------------------------
     def _locate_in_play_pokemon(self, player: PlayerState, pokemon_id: str) -> tuple[str | None, int | None, Card | None]:
         for zname in ("active", "bench"):
@@ -632,18 +864,23 @@ class PokemonTCGPlugin(TCGPlugin):
             return False
 
         mon = active_zone.cards[0]
-        hp = int(mon.metadata.get("hp", 0))
+        max_hp = effective_max_hp(mon)
         dmg = int(mon.metadata.get("damage", 0))
-        if dmg < hp:
+        if dmg < max_hp:
             return False
 
-        # Descartar Pokémon, pre-evoluciones y energías adjuntas
+        prize_value = max(1, int(mon.metadata.get("prize_value", 1)))
         knocked_out = active_zone.cards.pop(0)
         discard = owner.zones["discard"]
+
         for e_data in knocked_out.metadata.pop("attached_energies", []):
             discard.cards.append(Card(**e_data))
+        tool_data = knocked_out.metadata.pop("attached_tool", None)
+        if isinstance(tool_data, dict):
+            discard.cards.append(Card(**tool_data))
         for prev_data in knocked_out.metadata.pop("evolution_stack", []):
             discard.cards.append(Card(**prev_data))
+
         knocked_out.metadata["damage"] = 0
         knocked_out.metadata["special_conditions"] = []
         discard.cards.append(knocked_out)
@@ -652,29 +889,34 @@ class PokemonTCGPlugin(TCGPlugin):
             event_bus,
             "POKEMON_KNOCKED_OUT",
             credited_attacker_id,
-            {"owner_id": owner_id, "pokemon_id": knocked_out.card_id, "pokemon_name": knocked_out.name},
+            {
+                "owner_id": owner_id,
+                "pokemon_id": knocked_out.card_id,
+                "pokemon_name": knocked_out.name,
+                "prize_value": prize_value,
+            },
         )
 
-        # Tomar 1 carta de premio (estándar 1 premio para Pokémon regulares)
         prizes_zone = attacker.zones["prizes"]
-        if prizes_zone.cards:
-            prize_card = prizes_zone.cards.pop(0)
-            attacker.zones["hand"].cards.append(prize_card)
+        taken_count = min(prize_value, len(prizes_zone.cards))
+        for _ in range(taken_count):
+            attacker.zones["hand"].cards.append(prizes_zone.cards.pop(0))
         attacker.resources["prizes_remaining"] = len(prizes_zone.cards)
 
         self._emit(
             event_bus,
             "PRIZE_TAKEN",
             credited_attacker_id,
-            {"prizes_remaining": attacker.resources["prizes_remaining"]},
+            {
+                "prizes_taken": taken_count,
+                "prizes_remaining": attacker.resources["prizes_remaining"],
+            },
         )
 
-        # Promover automáticamente el primer Pokémon de la Banca si existe
         if owner.zones["bench"].cards:
             promoted = owner.zones["bench"].cards.pop(0)
             active_zone.cards.append(promoted)
 
-        # Verificar condiciones de victoria: sin premios restantes o rival sin Pokémon en juego
         if attacker.resources["prizes_remaining"] <= 0:
             self._emit(
                 event_bus,
@@ -690,3 +932,18 @@ class PokemonTCGPlugin(TCGPlugin):
                 {"winner_id": credited_attacker_id, "loser_id": owner_id, "reason": "no_pokemon_in_play"},
             )
         return True
+
+from card_tcg_ia.plugins.pokemon.catalog import (
+    DeckValidationResult,
+    PokemonCatalogClient,
+    is_card_legal_in_format,
+    validate_pokemon_deck,
+)
+
+__all__ = [
+    "DeckValidationResult",
+    "PokemonCatalogClient",
+    "PokemonTCGPlugin",
+    "is_card_legal_in_format",
+    "validate_pokemon_deck",
+]

@@ -25,7 +25,7 @@ _SUMMON_LABELS: dict[str, str] = {
 
 
 class AnimeNarrator:
-    """Traduce eventos de GameEngine en anuncios y narración dramática estilo anime."""
+    """Traduce eventos de GameEngine y plugins TCG en anuncios y narración dramática estilo anime."""
 
     def __init__(self, event_bus: EventBus, style: str = "shonen_duel") -> None:
         self.event_bus = event_bus
@@ -35,6 +35,7 @@ class AnimeNarrator:
 
     def _register_handlers(self) -> None:
         for event_type in (
+            # Núcleo y Duel Monsters
             "TURN_STARTED",
             "PHASE_CHANGED",
             "CARD_DRAWN",
@@ -57,6 +58,21 @@ class AnimeNarrator:
             "POSITION_CHANGED",
             "PHASE_TRIGGER_ACTIVATED",
             "BATTLE_TRIGGER_ACTIVATED",
+            # Pokémon TCG
+            "MULLIGAN_DECLARED",
+            "OPENING_SETUP_READY",
+            "POKEMON_PLAYED",
+            "POKEMON_EVOLVED",
+            "ENERGY_ATTACHED",
+            "TRAINER_PLAYED",
+            "TOOL_ATTACHED",
+            "ABILITY_USED",
+            "POKEMON_RETREATED",
+            "POKEMON_ATTACKED",
+            "POKEMON_KNOCKED_OUT",
+            "PRIZE_TAKEN",
+            "SPECIAL_CONDITION_DAMAGE",
+            "CONFUSION_SELF_DAMAGE",
         ):
             self.event_bus.subscribe(event_type, self._handle_event)
 
@@ -65,20 +81,188 @@ class AnimeNarrator:
         self.history.append(line)
 
     def narrate(self, event: GameEvent) -> NarrationLine:
-        actor = event.payload.get("actor_name") or event.actor_id or "El duelista"
+        actor = event.payload.get("actor_name") or event.actor_id or "El jugador"
         payload = event.payload
 
         if event.event_type == "GAME_OVER":
             winner_id = payload.get("winner_id", actor)
             loser_id = payload.get("loser_id", "el rival")
+            reason = str(payload.get("reason", "lp_zero"))
+            if reason == "all_prizes_taken":
+                body = f"¡{winner_id} toma su última Carta de Premio y conquista el combate Pokémon contra {loser_id}!"
+                headline = "¡COMBATE POKÉMON DECIDIDO!"
+            elif reason == "no_pokemon_in_play":
+                body = f"{loser_id} se queda sin Pokémon en combate. ¡{winner_id} se lleva la victoria!"
+                headline = "¡COMBATE POKÉMON DECIDIDO!"
+            elif reason == "deck_out":
+                body = f"{loser_id} no puede robar al inicio del turno. ¡{winner_id} gana por agotamiento de mazo!"
+                headline = "¡VICTORIA POR DECK-OUT!"
+            else:
+                body = f"Los LP de {loser_id} llegan a 0. ¡{winner_id} se alza con la victoria!"
+                headline = "¡DUELO DECIDIDO!"
             return NarrationLine(
                 event_type=event.event_type,
                 style=self.style,
-                headline="¡DUELO DECIDIDO!",
-                body=f"Los LP de {loser_id} llegan a 0. ¡{winner_id} se alza con la victoria!",
-                tags=["fin", "victoria"],
+                headline=headline,
+                body=body,
+                tags=["fin", "victoria", reason],
             )
 
+        # --- Eventos de Pokémon TCG ---
+        if event.event_type == "MULLIGAN_DECLARED":
+            count = payload.get("mulligans", 1)
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline="¡MULLIGAN EN MANO INICIAL!",
+                body=f"{actor} no encontró Pokémon Básicos y baraja una nueva mano inicial (Mulligan #{count}).",
+                tags=["pokemon", "setup"],
+            )
+
+        if event.event_type == "OPENING_SETUP_READY":
+            prizes = payload.get("prizes_count", 6)
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline="¡PREPARACIÓN DE COMBATE LISTA!",
+                body=f"{actor} despliega su mano inicial y coloca {prizes} Cartas de Premio en la arena.",
+                tags=["pokemon", "setup"],
+            )
+
+        if event.event_type == "POKEMON_PLAYED":
+            cname = payload.get("card_name", "un Pokémon")
+            zone = " el Puesto Activo" if payload.get("to_zone") == "active" else " la Banca"
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline=f"¡{cname.upper()} ENTRA AL CAMPO!",
+                body=f"¡Adelante! {actor} envía a {cname} hacia{zone}.",
+                tags=["pokemon", "entrada"],
+            )
+
+        if event.event_type == "POKEMON_EVOLVED":
+            base_name = payload.get("from_pokemon", "su Pokémon")
+            evo_name = payload.get("to_pokemon", "su evolución")
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline=f"¡EVOLUCIÓN A {evo_name.upper()}!",
+                body=f"¡Un resplandor envuelve a {base_name}! {actor} lo evoluciona en {evo_name}.",
+                tags=["pokemon", "evolucion"],
+            )
+
+        if event.event_type == "ENERGY_ATTACHED":
+            etype = str(payload.get("energy_type", "básica")).upper()
+            target = payload.get("target_pokemon_name", "su Pokémon")
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline=f"¡ENERGÍA {etype} UNIDA!",
+                body=f"{actor} carga energía {etype} sobre {target}, preparando su próximo movimiento.",
+                tags=["pokemon", "energia"],
+            )
+
+        if event.event_type == "TRAINER_PLAYED":
+            cname = payload.get("card_name", "una carta de Entrenador")
+            subtype = str(payload.get("subtype", "item")).upper()
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline=f"¡ENTRENADOR ({subtype}): {cname.upper()}!",
+                body=f"{actor} juega {cname} para cambiar el ritmo estratégico del combate.",
+                tags=["pokemon", "entrenador"],
+            )
+
+        if event.event_type == "TOOL_ATTACHED":
+            tname = payload.get("tool_name", "una Herramienta")
+            target = payload.get("target_pokemon_name", "su Pokémon")
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline="¡HERRAMIENTA EQUIPADA!",
+                body=f"{actor} equipa {tname} a {target} reforzando sus capacidades.",
+                tags=["pokemon", "herramienta"],
+            )
+
+        if event.event_type == "ABILITY_USED":
+            mon = payload.get("pokemon_name", "El Pokémon")
+            ab_name = payload.get("ability_name", "su Habilidad")
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline=f"¡HABILIDAD: {ab_name.upper()}!",
+                body=f"¡{mon} desata su habilidad '{ab_name}' bajo las órdenes de {actor}!",
+                tags=["pokemon", "habilidad"],
+            )
+
+        if event.event_type == "POKEMON_RETREATED":
+            old_mon = payload.get("retreated_pokemon", "su Pokémon")
+            new_mon = payload.get("new_active_pokemon", "su relevo")
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline="¡CAMBIO EN EL PUESTO ACTIVO!",
+                body=f"{actor} retira a {old_mon} a la Banca y envía al frente a {new_mon}.",
+                tags=["pokemon", "retirada"],
+            )
+
+        if event.event_type == "POKEMON_ATTACKED":
+            attacker = payload.get("attacker", "El Pokémon")
+            atk_name = payload.get("attack_name", "Ataque")
+            defender = payload.get("defender", "el rival")
+            dmg = payload.get("damage", 0)
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline=f"¡{attacker.upper()} USA {atk_name.upper()}!",
+                body=f"¡Impacto directo sobre {defender} por {dmg} puntos de daño!",
+                tags=["pokemon", "ataque"],
+            )
+
+        if event.event_type == "POKEMON_KNOCKED_OUT":
+            mon = payload.get("pokemon_name", "El Pokémon")
+            pval = payload.get("prize_value", 1)
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline=f"¡{mon.upper()} FUERA DE COMBATE!",
+                body=f"¡{mon} cae debilitado! {actor} tiene derecho a tomar {pval} Carta(s) de Premio.",
+                tags=["pokemon", "ko"],
+            )
+
+        if event.event_type == "PRIZE_TAKEN":
+            rem = payload.get("prizes_remaining", "?")
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline="¡CARTA DE PREMIO TOMADA!",
+                body=f"{actor} reclama su premio. ¡Le quedan {rem} premio(s) para ganar!",
+                tags=["pokemon", "premio"],
+            )
+
+        if event.event_type == "SPECIAL_CONDITION_DAMAGE":
+            mon = payload.get("pokemon", "El Pokémon")
+            dmg = payload.get("damage", 0)
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline="¡CHEQUEO POKÉMON!",
+                body=f"Las Condiciones Especiales afectan a {mon} por {dmg} de daño entre turnos.",
+                tags=["pokemon", "condicion_especial"],
+            )
+
+        if event.event_type == "CONFUSION_SELF_DAMAGE":
+            mon = payload.get("pokemon", "El Pokémon")
+            dmg = payload.get("damage", 30)
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline="¡CONFUSIÓN EN PLENO ATAQUE!",
+                body=f"¡Está tan confundido que {mon} falla y se hiere a sí mismo por {dmg} de daño!",
+                tags=["pokemon", "confusion"],
+            )
+
+        # --- Eventos de Duel Monsters y Motor Base ---
         if event.event_type == "TOKEN_CREATED":
             card_name = payload.get("card_name", "una Ficha")
             position = payload.get("position", "ATK")

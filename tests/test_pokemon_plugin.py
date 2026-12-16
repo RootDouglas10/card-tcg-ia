@@ -278,3 +278,50 @@ def test_pokemon_abilities_special_conditions_and_rule_box_multi_prizes() -> Non
     plugin.apply_pokemon_checkup(state, coin_flip=True)
     assert ralts.metadata["damage"] == 30
     assert ralts.metadata["special_conditions"] == ["poisoned"]
+
+
+def test_pokemon_check_victory_and_advance_turn() -> None:
+    plugin = PokemonTCGPlugin(prize_count=6)
+    state = plugin.create_initial_state("poke-rules-1", "Ash", "Misty")
+    state.phase = "main"
+
+    active_p1 = plugin.make_pokemon_card("p1-act", "Pikachu", hp=60, pokemon_type="lightning")
+    bench_p1 = plugin.make_pokemon_card("p1-ben", "Raichu", hp=90, pokemon_type="lightning")
+    active_p2 = plugin.make_pokemon_card("p2-act", "Staryu", hp=60, pokemon_type="water")
+    bench_p2 = plugin.make_pokemon_card("p2-ben", "Goldeen", hp=60, pokemon_type="water")
+
+    state.players["p1"].zones["active"].cards.append(active_p1)
+    state.players["p1"].zones["bench"].cards.append(bench_p1)
+    state.players["p2"].zones["active"].cards.append(active_p2)
+    state.players["p2"].zones["bench"].cards.append(bench_p2)
+
+    for i in range(6):
+        state.players["p1"].zones["prizes"].cards.append(
+            plugin.make_basic_energy(f"pz1-{i}", "lightning")
+        )
+        state.players["p2"].zones["prizes"].cards.append(
+            plugin.make_basic_energy(f"pz2-{i}", "water")
+        )
+
+    for i in range(10):
+        state.players["p1"].zones["deck"].cards.append(
+            plugin.make_basic_energy(f"dk1-{i}", "lightning")
+        )
+        state.players["p2"].zones["deck"].cards.append(
+            plugin.make_basic_energy(f"dk2-{i}", "water")
+        )
+
+    winner, reason = plugin.check_victory(state)
+    assert winner is None
+    assert reason is None
+
+    state.players["p1"].zones["prizes"].cards.clear()
+    winner, reason = plugin.check_victory(state)
+    assert winner is not None
+    assert winner.player_id == "p1"
+    assert reason == "all_prizes_taken"
+
+    plugin.advance_turn(state, coin_flip=True)
+    assert state.turn == 2
+    assert state.active_player_id == "p2"
+    assert state.phase == "draw"

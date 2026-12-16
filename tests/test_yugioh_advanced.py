@@ -187,3 +187,28 @@ def test_advanced_pendulum_xyz_position_and_card_effects() -> None:
     assert "¡MATERIAL XYZ DESACOPLADO!" in headlines
     assert "¡CAMBIO A POSICIÓN DEF!" in headlines
     assert "¡EFECTO RESUELTO!" in headlines
+
+from card_tcg_ia.core.models import Card
+
+def test_duel_monsters_trap_same_turn_and_battle_damage():
+    plugin = DuelMonsterPlugin()
+    state = plugin.create_initial_state("duel-rules-1", "Yugi", "Kaiba")
+    state.phase = "main_1"
+
+    trap = Card(card_id="t1", name="Mirror Force", card_type="trap", card_subtype="normal")
+    state.players["p1"].zones["hand"].cards.append(trap)
+    assert plugin.set_card(state, "p1", "t1") is True
+    assert plugin.can_activate_spell_trap(state, "p1", trap, "spell_trap_zone") is False
+
+    state.turn = 2
+    state.phase = "battle"
+    atk_mon = Card(card_id="m1", name="Dark Magician", card_type="monster", atk=2500, defense=2100, position="ATK")
+    def_mon = Card(card_id="m2", name="Mystic Clown", card_type="monster", atk=1500, defense=1000, position="ATK")
+    state.players["p1"].zones["field"].cards.append(atk_mon)
+    state.players["p2"].zones["field"].cards.append(def_mon)
+
+    res = plugin.attack_monster(state, "p1", "m1", "p2", "m2")
+    assert res["ok"] is True
+    assert res["lp_damage"] == 1000
+    assert state.players["p2"].resources["lp"] == 7000
+    assert "m2" in res["destroyed_ids"]

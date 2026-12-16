@@ -19,6 +19,9 @@ from card_tcg_ia.plugins.generic import GenericTCGPlugin
 from card_tcg_ia.plugins.magic.plugin import MagicPlugin
 from card_tcg_ia.ui.cli import DuelCLI
 
+from typing import Any
+from card_tcg_ia.core.models import GameState, PlayerState
+
 console = Console()
 
 PLUGINS: dict[str, type[TCGPlugin]] = {
@@ -219,3 +222,65 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+def evaluate_plugin_victory(plugin: Any, state: GameState, deck_out_player_id: str | None = None) -> tuple[PlayerState | None, str | None]:
+    """Evalúa victoria de forma compatible entre plugins de Magic, Duel Monsters y Pokémon."""
+    if not hasattr(plugin, "check_victory"):
+        return None, None
+
+    tcg_name = getattr(plugin, "tcg_id", None) or getattr(plugin, "game_id", "")
+    if tcg_name == "pokemon":
+        winner, reason = plugin.check_victory(state)
+        return winner, reason
+
+    if tcg_name == "duel_monsters":
+        try:
+            winner = plugin.check_victory(state, deck_out_player_id=deck_out_player_id)
+        except TypeError:
+            winner = plugin.check_victory(state)
+        if winner is not None:
+            reason = "deck_out" if deck_out_player_id else "lp_zero"
+            return winner, reason
+        return None, None
+
+    winner = plugin.check_victory(state)
+    if winner is not None:
+        return winner, "life_zero"
+    return None, None
+
+
+def step_plugin_turn(plugin: Any, state: GameState, event_bus: Any = None) -> GameState:
+    """Avanza el turno/fase delegando las reglas específicas de cada TCG cuando estén disponibles."""
+    tcg_name = getattr(plugin, "tcg_id", None) or getattr(plugin, "game_id", "")
+
+    if tcg_name == "pokemon" and hasattr(plugin, "advance_turn"):
+        return plugin.advance_turn(state, event_bus=event_bus)
+
+    if tcg_name == "duel_monsters" and hasattr(plugin, "next_phase"):
+        current = getattr(state, "phase", "draw")
+        next_p = plugin.next_phase(current)
+        state.phase = next_p
+        if next_p == "draw":
+            state.turn += 1
+            player_ids = list(state.players.keys())
+            if player_ids:
+                curr_idx = player_ids.index(state.active_player_id) if state.active_player_id in player_ids else 0
+                state.active_player_id = player_ids[(curr_idx + 1) % len(player_ids)]
+            for p in state.players.values():
+                if isinstance(getattr(p, "flags", None), dict):
+                    p.flags.pop("normal_summoned_turn", None)
+                if isinstance(getattr(p, "metadata", None), dict):
+                    p.metadata.pop("normal_summoned_turn", None)
+                field_zone = p.zones.get("field")
+                if field_zone:
+                    for c in field_zone.cards:
+                        c.metadata.pop("attacked_turn", None)
+        return state
+
+    if hasattr(plugin, "advance_phase"):
+        try:
+            return plugin.advance_phase(state, event_bus=event_bus)
+        except TypeError:
+            return plugin.advance_phase(state)
+
+    return state

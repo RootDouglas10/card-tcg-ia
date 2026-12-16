@@ -9,6 +9,7 @@ from card_tcg_ia.plugins.base import TCGPlugin
 
 
 MANA_COLORS: tuple[str, ...] = ("W", "U", "B", "R", "G", "C")
+MAGIC_COLORS: frozenset[str] = frozenset({"W", "U", "B", "R", "G"})
 
 MAGIC_PHASES: tuple[str, ...] = (
     "beginning",
@@ -238,8 +239,44 @@ class MagicPlugin(TCGPlugin):
         if all_passed:
             self.passed_priority.clear()
             if self.stack:
-                return self.resolve_top_stack_item(event_bus=event_bus)
+                return self.resolve_top_stack_item(event_bus=event_bus, state=state)
         return None
+
+    def _cleanup_zero_toughness_creatures(
+        self,
+        state: GameState,
+        event_bus: EventBus | None = None,
+    ) -> list[str]:
+        """Envía al cementerio criaturas en campo cuya resistencia efectiva sea menor o igual a 0."""
+        destroyed_ids: list[str] = []
+        for player in state.players.values():
+            bf = player.zones.get("battlefield")
+            gy = player.zones.get("graveyard")
+            if not bf:
+                continue
+            survivors: list[Card] = []
+            for card in bf.cards:
+                if card.card_type == "creature":
+                    raw_toughness = (
+                        int(card.metadata["toughness"])
+                        if "toughness" in card.metadata
+                        else int(card.defense)
+                    )
+                    if raw_toughness <= 0:
+                        destroyed_ids.append(card.card_id)
+                        if gy is not None:
+                            gy.cards.append(card)
+                        continue
+                survivors.append(card)
+            bf.cards = survivors
+
+        if destroyed_ids:
+            self._publish_event(
+                event_bus,
+                "magic_creatures_destroyed",
+                {"destroyed_card_ids": destroyed_ids},
+            )
+        return destroyed_ids
 
     def push_to_stack(
         self,
@@ -262,11 +299,41 @@ class MagicPlugin(TCGPlugin):
         )
         return len(self.stack)
 
-    def resolve_top_stack_item(self, event_bus: EventBus | None = None) -> StackItem | None:
+    def resolve_top_stack_item(
+        self,
+        event_bus: EventBus | None = None,
+        state: GameState | None = None,
+    ) -> StackItem | None:
         if not self.stack:
             return None
         resolved = self.stack.pop()
         self.passed_priority.clear()
+
+        if state is not None and isinstance(resolved.payload, dict):
+            effect = str(resolved.payload.get("effect", "")).lower()
+            amount = int(resolved.payload.get("amount", 0))
+            if effect == "damage" and amount > 0:
+                target_pid = resolved.payload.get("target_player_id")
+                if not target_pid:
+                    target_pid = next(
+                        (pid for pid in state.players if pid != resolved.controller_id),
+                        None,
+                    )
+                if target_pid in state.players:
+                    cur_life = int(state.players[target_pid].resources.get("life", 20))
+                    state.players[target_pid].resources["life"] = cur_life - amount
+            elif effect == "draw" and amount > 0:
+                ctrl_player = state.players.get(resolved.controller_id)
+                if ctrl_player is not None:
+                    lib = ctrl_player.zones.get("library")
+                    hand = ctrl_player.zones.get("hand")
+                    if lib is not None and hand is not None:
+                        for _ in range(amount):
+                            if not lib.cards:
+                                ctrl_player.resources["deck_out"] = 1
+                                break
+                            hand.cards.append(lib.cards.pop(0))
+
         self._publish_event(
             event_bus,
             "magic_stack_resolved",
@@ -604,7 +671,119 @@ class MagicPlugin(TCGPlugin):
 
     def check_victory(self, state: GameState) -> PlayerState | None:
         players = list(state.players.values())
-        alive_players = [p for p in players if p.resources.get("life", 0) > 0]
-        if len(alive_players) == 1 and len(players) > 1:
+        if len(players) <= 1:
+            return None
+
+        losers: set[str] = set()
+        for p in players:
+            if int(p.resources.get("life", 20)) <= 0 or int(p.resources.get("deck_out", 0)) > 0:
+                losers.add(p.player_id)
+            elif (
+                state.phase == "beginning"
+                and self.current_step == "draw"
+                and state.active_player_id == p.player_id
+            ):
+                lib = p.zones.get("library")
+                if lib is not None and len(lib.cards) == 0:
+                    losers.add(p.player_id)
+
+        alive_players = [p for p in players if p.player_id not in losers]
+        if len(alive_players) == 1:
             return alive_players[0]
         return None
+
+    def can_pay_mana(self, player_id: str, cost: dict[str, int]) -> bool:
+        self._ensure_player_state(player_id)
+        pool = dict(self.mana_pools[player_id])
+        generic_needed = 0
+
+        for symbol, raw_amount in cost.items():
+            amount = max(0, int(raw_amount))
+            if amount == 0:
+                continue
+            key = symbol.strip().upper()
+            if key in MAGIC_COLORS or key == "C":
+                available = pool.get(key, 0)
+                if available < amount:
+                    return False
+                pool[key] = available - amount
+            else:
+                generic_needed += amount
+
+        return sum(pool.values()) >= generic_needed
+
+    def pay_mana(
+        self,
+        player_id: str,
+        cost: dict[str, int],
+        event_bus: EventBus | None = None,
+    ) -> bool:
+        if not self.can_pay_mana(player_id, cost):
+            return False
+
+        self._ensure_player_state(player_id)
+        pool = self.mana_pools[player_id]
+        generic_needed = 0
+
+        for symbol, raw_amount in cost.items():
+            amount = max(0, int(raw_amount))
+            if amount == 0:
+                continue
+            key = symbol.strip().upper()
+            if key in MAGIC_COLORS or key == "C":
+                pool[key] -= amount
+            else:
+                generic_needed += amount
+
+        for color in ("C", "G", "R", "U", "B", "W"):
+            if generic_needed <= 0:
+                break
+            take = min(pool.get(color, 0), generic_needed)
+            pool[color] -= take
+            generic_needed -= take
+
+        self._publish_event(
+            event_bus,
+            "magic_mana_paid",
+            {"player_id": player_id, "cost": dict(cost), "remaining_pool": dict(pool)},
+        )
+        return True
+
+    def play_land(
+        self,
+        state: GameState,
+        player_id: str,
+        card_id: str,
+        event_bus: EventBus | None = None,
+    ) -> bool:
+        if not self.can_play_land(player_id, state.phase):
+            return False
+        player = state.players.get(player_id)
+        if player is None:
+            return False
+        hand = player.zones.get("hand")
+        battlefield = player.zones.get("battlefield")
+        if hand is None or battlefield is None:
+            return False
+
+        card = next((c for c in hand.cards if c.card_id == card_id), None)
+        if card is None or card.card_type.lower() != "land":
+            return False
+
+        hand.cards.remove(card)
+        card.metadata["tapped"] = False
+        card.metadata["entered_turn"] = state.turn
+        battlefield.cards.append(card)
+        self.lands_played_this_turn[player_id] = self.lands_played_this_turn.get(player_id, 0) + 1
+
+        self._publish_event(
+            event_bus,
+            "magic_land_played",
+            {
+                "player_id": player_id,
+                "card_id": card.card_id,
+                "card_name": card.name,
+                "turn": state.turn,
+            },
+        )
+        return True

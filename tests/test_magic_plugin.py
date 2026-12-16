@@ -391,3 +391,22 @@ def test_tcg_selector_order_and_context_loading() -> None:
     assert magic_ctx["tcg_id"] == "magic"
     assert magic_ctx["starting_life"] == 20
     assert magic_ctx["plugin"].game_id == "magic"
+
+from card_tcg_ia.core.models import Card
+
+def test_magic_mana_payment_and_land_limit():
+    plugin = MagicPlugin()
+    state = plugin.create_initial_state(player_names=["Alice", "Bob"])
+    state.phase = "precombat_main"
+
+    plugin.add_mana("p1", {"R": 2, "G": 1})
+    assert plugin.can_pay_mana("p1", {"R": 1, "generic": 2}) is True
+    assert plugin.pay_mana("p1", {"R": 1, "generic": 2}) is True
+    assert plugin.can_pay_mana("p1", {"U": 1}) is False
+
+    land1 = Card(card_id="l1", name="Mountain", card_type="land", card_subtype="basic")
+    land2 = Card(card_id="l2", name="Mountain", card_type="land", card_subtype="basic")
+    state.players["p1"].zones["hand"].cards.extend([land1, land2])
+
+    assert plugin.play_land(state, "p1", "l1") is True
+    assert plugin.play_land(state, "p1", "l2") is False

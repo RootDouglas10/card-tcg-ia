@@ -1,3 +1,7 @@
+from __future__ import annotations
+
+from typing import Any
+
 from card_tcg_ia.core.events import EventBus, GameEvent
 from card_tcg_ia.core.models import Card, GameState, PlayerState, Zone
 from card_tcg_ia.plugins.advanced_mechanics import AdvancedDuelMechanics
@@ -8,6 +12,21 @@ from card_tcg_ia.plugins.chain_engine import ChainResolver
 SPELL_SUBTYPES = {"normal", "continuous", "equip", "quick_play", "ritual", "field"}
 TRAP_SUBTYPES = {"normal", "continuous", "counter"}
 EGYPTIAN_GODS = {"slifer", "ra", "obelisk"}
+
+
+def _spell_speed_for_card(card: Card, subtype: str) -> int:
+    if "spell_speed" in card.metadata:
+        try:
+            speed = int(card.metadata["spell_speed"])
+            if speed in (1, 2, 3):
+                return speed
+        except (TypeError, ValueError):
+            pass
+    if card.card_type == "trap":
+        return 3 if subtype == "counter" else 2
+    if card.card_type == "spell" and subtype == "quick_play":
+        return 2
+    return 1
 
 
 class DuelMonsterPlugin(TCGPlugin):
@@ -40,6 +59,52 @@ class DuelMonsterPlugin(TCGPlugin):
         self.chains = ChainResolver(event_bus=event_bus)
         self.effects = CardEffectRegistry()
         self.advanced = AdvancedDuelMechanics()
+
+    def resolve_chain(
+        self,
+        state: GameState,
+        event_bus: EventBus | None = None,
+    ) -> list[dict[str, Any]]:
+        """Resuelve la cadena actual en orden LIFO (último en entrar, primero en resolverse)."""
+        bus = event_bus or self.event_bus
+        links: list[Any] = []
+
+        if hasattr(self, "chains") and self.chains is not None:
+            for attr_name in ("links", "chain", "stack", "items"):
+                raw = getattr(self.chains, attr_name, None)
+                if isinstance(raw, list):
+                    links = list(raw)
+                    raw.clear()
+                    break
+
+        resolved_entries: list[dict[str, Any]] = []
+        for link in reversed(links):
+            if isinstance(link, dict):
+                if link.get("negated"):
+                    continue
+                resolved_entries.append(dict(link))
+            else:
+                if getattr(link, "negated", False):
+                    continue
+                resolved_entries.append(
+                    {
+                        "chain_link": getattr(link, "link_index", None),
+                        "card_id": getattr(link, "source_id", getattr(link, "card_id", None)),
+                        "card_name": getattr(link, "source_name", getattr(link, "card_name", None)),
+                        "player_id": getattr(link, "player_id", None),
+                        "spell_speed": getattr(link, "spell_speed", None),
+                    }
+                )
+
+        if bus is not None:
+            bus.publish(
+                GameEvent(
+                    event_type="CHAIN_RESOLVED",
+                    actor_id=state.active_player_id,
+                    payload={"resolved_count": len(resolved_entries), "links": resolved_entries},
+                )
+            )
+        return resolved_entries
 
     def _build_zones(self) -> dict[str, Zone]:
         return {
@@ -146,15 +211,17 @@ class DuelMonsterPlugin(TCGPlugin):
         return True
 
     def _god_key(self, card: Card) -> str | None:
-        raw = str(card.metadata.get("god_key") or card.card_subtype or "").lower()
+        raw = str(card.metadata.get("god_key") or "").lower()
         if raw in EGYPTIAN_GODS:
             return raw
-        cname = card.name.lower()
-        if "slifer" in cname or "cielo" in cname:
+        if str(card.card_subtype or "").lower() in EGYPTIAN_GODS:
+            return str(card.card_subtype).lower()
+        tokens = set(card.name.lower().replace(",", " ").split())
+        if {"slifer", "cielo"} & tokens:
             return "slifer"
-        if "ra" in cname or "alado" in cname:
+        if {"ra", "alado"} & tokens:
             return "ra"
-        if "obelisk" in cname or "obelisco" in cname:
+        if {"obelisk", "obelisco"} & tokens:
             return "obelisk"
         return None
 
@@ -174,6 +241,8 @@ class DuelMonsterPlugin(TCGPlugin):
             return False
         player = state.players.get(player_id)
         if player is None:
+            return False
+        if isinstance(player.resources, dict) and player.resources.get("normal_summoned_turn") == state.turn:
             return False
         player_flags = getattr(player, "flags", None)
         if isinstance(player_flags, dict) and player_flags.get("normal_summoned_turn") == state.turn:
@@ -239,6 +308,8 @@ class DuelMonsterPlugin(TCGPlugin):
         card.position = position if position in ("ATK", "DEF") else "ATK"
         field_zone.cards.append(card)
 
+        if isinstance(player.resources, dict):
+            player.resources["normal_summoned_turn"] = state.turn
         player_flags = getattr(player, "flags", None)
         if isinstance(player_flags, dict):
             player_flags["normal_summoned_turn"] = state.turn
@@ -489,10 +560,9 @@ class DuelMonsterPlugin(TCGPlugin):
         field = player.zones.get("field")
         if hand is None or field is None:
             return False
-        idx = next((i for i, c in enumerate(hand.cards) if c.card_id == ritual_card_id), None)
-        if idx is None:
+        card = next((c for c in hand.cards if c.card_id == ritual_card_id), None)
+        if card is None:
             return False
-        card = hand.cards[idx]
         materials = self._collect_and_send_materials(player, tribute_ids, ("hand", "field"), "graveyard")
         if not materials:
             return False
@@ -504,7 +574,15 @@ class DuelMonsterPlugin(TCGPlugin):
                 field.cards.append(m)
             return False
 
-        hand.cards.pop(idx)
+        removed = False
+        for i, c in enumerate(hand.cards):
+            if c.card_id == card.card_id:
+                hand.cards.pop(i)
+                removed = True
+                break
+        if not removed:
+            return False
+
         card.position = position if position in ("ATK", "DEF") else "ATK"
         field.cards.append(card)
         if event_bus is not None:
@@ -685,3 +763,272 @@ class DuelMonsterPlugin(TCGPlugin):
             if subtype == "quick_play":
                 if from_zone == "hand":
                     return is_owner_turn and state.phase in ("main_1", "main_2", "battle")
+                if from_zone == "spell_trap_zone":
+                    if set_turn is None or int(set_turn) >= state.turn:
+                        return False
+                    return state.phase in ("draw", "standby", "main_1", "battle", "main_2", "end")
+                return False
+
+            if from_zone != "hand":
+                return False
+            return is_owner_turn and state.phase in ("main_1", "main_2")
+
+        # Trampas: no pueden activarse en el mismo turno en que fueron colocadas (salvo efecto explícito)
+        if subtype not in TRAP_SUBTYPES:
+            return False
+        if from_zone != "spell_trap_zone":
+            return False
+        if set_turn is None or int(set_turn) >= state.turn:
+            return bool(card.metadata.get("can_activate_set_turn", False))
+        if subtype == "counter":
+            return in_response_to is not None
+        return state.phase in ("draw", "standby", "main_1", "battle", "main_2", "end")
+
+    def activate_spell_trap(
+        self,
+        state: GameState,
+        player_id: str,
+        card_id: str,
+        from_zone: str = "hand",
+        in_response_to: str | None = None,
+        event_bus: EventBus | None = None,
+    ) -> bool:
+        """Activa una Mágica o Trampa válida, la registra en cadena si aplica y emite evento."""
+        bus = event_bus or self.event_bus
+        player = state.players.get(player_id)
+        if player is None:
+            return False
+        zone = player.zones.get(from_zone)
+        if zone is None:
+            return False
+
+        idx = next((i for i, c in enumerate(zone.cards) if c.card_id == card_id), None)
+        if idx is None:
+            return False
+
+        card = zone.cards[idx]
+        if not self.can_activate_spell_trap(state, player_id, card, from_zone, in_response_to):
+            return False
+
+        subtype = (card.card_subtype or "normal").lower()
+        spell_speed = _spell_speed_for_card(card, subtype)
+
+        if hasattr(self, "chains") and self.chains is not None and hasattr(self.chains, "can_chain"):
+            if not self.chains.can_chain(spell_speed):
+                return False
+
+        card.position = "ATK"
+
+        if card.card_type == "spell" and subtype == "field":
+            field_spell_zone = player.zones.get("field_spell")
+            graveyard = player.zones.get("graveyard")
+            if field_spell_zone is not None:
+                if len(field_spell_zone.cards) >= 1:
+                    old_field = field_spell_zone.cards.pop(0)
+                    if graveyard is not None and not self._is_token(old_field):
+                        graveyard.cards.append(old_field)
+                zone.cards.pop(idx)
+                field_spell_zone.cards.append(card)
+                dest_zone = "field_spell"
+            else:
+                return False
+        elif from_zone == "hand" and (
+            card.card_type == "trap" or subtype in ("continuous", "equip", "quick_play")
+        ):
+            st_zone = player.zones.get("spell_trap_zone")
+            if st_zone is None or len(st_zone.cards) >= 5:
+                return False
+            zone.cards.pop(idx)
+            st_zone.cards.append(card)
+            dest_zone = "spell_trap_zone"
+        else:
+            dest_zone = from_zone
+
+        if hasattr(self, "chains") and self.chains is not None:
+            add_link = getattr(self.chains, "add_link", None)
+            if callable(add_link):
+                try:
+                    add_link(
+                        state=state,
+                        player_id=player_id,
+                        source_id=card.card_id,
+                        source_name=card.name,
+                        spell_speed=spell_speed,
+                        effect_type=f"{card.card_type}_{subtype}",
+                        payload={"from_zone": from_zone, "to_zone": dest_zone, "in_response_to": in_response_to},
+                    )
+                except TypeError:
+                    pass
+
+        if bus is not None:
+            bus.publish(
+                GameEvent(
+                    event_type="CARD_ACTIVATED",
+                    actor_id=player_id,
+                    payload={
+                        "card_id": card.card_id,
+                        "card_name": card.name,
+                        "card_type": card.card_type,
+                        "card_subtype": subtype,
+                        "spell_speed": spell_speed,
+                        "from_zone": from_zone,
+                        "to_zone": dest_zone,
+                    },
+                )
+            )
+        return True
+
+    def change_position(
+        self,
+        state: GameState,
+        player_id: str,
+        card_id: str,
+        new_position: str,
+        event_bus: EventBus | None = None,
+    ) -> bool:
+        """Cambia un monstruo propio entre ATK y DEF en fase principal (1 vez por turno, sin haber atacado)."""
+        bus = event_bus or self.event_bus
+        if state.phase not in ("main_1", "main_2") or state.active_player_id != player_id:
+            return False
+        if new_position not in ("ATK", "DEF"):
+            return False
+
+        player = state.players.get(player_id)
+        if player is None:
+            return False
+        field_zone = player.zones.get("field")
+        if field_zone is None:
+            return False
+
+        card = next((c for c in field_zone.cards if c.card_id == card_id), None)
+        if card is None or card.position == new_position:
+            return False
+        if card.metadata.get("attacked_turn") == state.turn:
+            return False
+        if card.metadata.get("position_changed_turn") == state.turn:
+            return False
+
+        card.position = new_position
+        card.metadata["position_changed_turn"] = state.turn
+        if bus is not None:
+            bus.publish(
+                GameEvent(
+                    event_type="POSITION_CHANGED",
+                    actor_id=player_id,
+                    payload={
+                        "card_id": card.card_id,
+                        "card_name": card.name,
+                        "new_position": new_position,
+                    },
+                )
+            )
+        return True
+
+    def attack_monster(
+        self,
+        state: GameState,
+        attacker_player_id: str,
+        attacker_card_id: str,
+        defender_player_id: str,
+        target_card_id: str | None = None,
+        event_bus: EventBus | None = None,
+    ) -> dict[str, Any]:
+        """Resuelve un ataque de un monstruo en ATK contra otro monstruo o ataque directo."""
+        bus = event_bus or self.event_bus
+        if state.phase != "battle" or state.active_player_id != attacker_player_id:
+            return {"ok": False, "reason": "invalid_phase_or_turn"}
+
+        atk_player = state.players.get(attacker_player_id)
+        def_player = state.players.get(defender_player_id)
+        if atk_player is None or def_player is None:
+            return {"ok": False, "reason": "player_not_found"}
+
+        atk_field = atk_player.zones.get("field")
+        def_field = def_player.zones.get("field")
+        if atk_field is None or def_field is None:
+            return {"ok": False, "reason": "field_not_found"}
+
+        attacker = next((c for c in atk_field.cards if c.card_id == attacker_card_id), None)
+        if attacker is None or attacker.position != "ATK":
+            return {"ok": False, "reason": "invalid_attacker"}
+        if attacker.metadata.get("attacked_turn") == state.turn:
+            return {"ok": False, "reason": "already_attacked"}
+
+        attacker.metadata["attacked_turn"] = state.turn
+        atk_val = max(0, int(attacker.atk))
+        lp_damage = 0
+        destroyed_ids: list[str] = []
+
+        if target_card_id is None:
+            if len(def_field.cards) > 0:
+                return {"ok": False, "reason": "must_target_defender_monster"}
+            lp_damage = atk_val
+            def_player.resources["lp"] = int(def_player.resources.get("lp", 8000)) - lp_damage
+        else:
+            defender = next((c for c in def_field.cards if c.card_id == target_card_id), None)
+            if defender is None:
+                return {"ok": False, "reason": "target_not_found"}
+
+            if defender.position == "ATK":
+                def_val = max(0, int(defender.atk))
+                if atk_val > def_val:
+                    lp_damage = atk_val - def_val
+                    def_player.resources["lp"] = int(def_player.resources.get("lp", 8000)) - lp_damage
+                    def_field.cards.remove(defender)
+                    self._send_card_to_graveyard_or_vanish(def_player, defender)
+                    destroyed_ids.append(defender.card_id)
+                elif atk_val < def_val:
+                    lp_damage = def_val - atk_val
+                    atk_player.resources["lp"] = int(atk_player.resources.get("lp", 8000)) - lp_damage
+                    atk_field.cards.remove(attacker)
+                    self._send_card_to_graveyard_or_vanish(atk_player, attacker)
+                    destroyed_ids.append(attacker.card_id)
+                else:
+                    def_field.cards.remove(defender)
+                    atk_field.cards.remove(attacker)
+                    self._send_card_to_graveyard_or_vanish(def_player, defender)
+                    self._send_card_to_graveyard_or_vanish(atk_player, attacker)
+                    destroyed_ids.extend([defender.card_id, attacker.card_id])
+            else:
+                def_val = max(0, int(defender.defense))
+                defender.position = "ATK"
+                if atk_val > def_val:
+                    def_field.cards.remove(defender)
+                    self._send_card_to_graveyard_or_vanish(def_player, defender)
+                    destroyed_ids.append(defender.card_id)
+                elif atk_val < def_val:
+                    lp_damage = def_val - atk_val
+                    atk_player.resources["lp"] = int(atk_player.resources.get("lp", 8000)) - lp_damage
+
+        if bus is not None:
+            bus.publish(
+                GameEvent(
+                    event_type="ATTACK_RESOLVED",
+                    actor_id=attacker_player_id,
+                    payload={
+                        "attacker_id": attacker.card_id,
+                        "target_card_id": target_card_id,
+                        "lp_damage": lp_damage,
+                        "destroyed_ids": destroyed_ids,
+                    },
+                )
+            )
+        return {"ok": True, "lp_damage": lp_damage, "destroyed_ids": destroyed_ids}
+
+    def check_victory(self, state: GameState, deck_out_player_id: str | None = None) -> PlayerState | None:
+        """Determina ganador si un jugador llega a 0 LP o pierde por mazo vacío (deck out)."""
+        loser_ids: set[str] = set()
+        if deck_out_player_id in state.players:
+            loser_ids.add(deck_out_player_id)
+
+        for pid, player in state.players.items():
+            if int(player.resources.get("lp", 8000)) <= 0:
+                loser_ids.add(pid)
+
+        if not loser_ids:
+            return None
+
+        remaining = [pid for pid in state.players if pid not in loser_ids]
+        if len(remaining) == 1:
+            return state.players[remaining[0]]
+        return None

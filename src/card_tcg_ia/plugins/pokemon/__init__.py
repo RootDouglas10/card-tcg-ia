@@ -1,7 +1,14 @@
 ﻿from typing import Any
+
 from card_tcg_ia.core.events import EventBus, GameEvent
 from card_tcg_ia.core.models import Card, GameState, PlayerState, Zone
 from card_tcg_ia.plugins.base import TCGPlugin
+from card_tcg_ia.plugins.pokemon.catalog import (
+    DeckValidationResult,
+    PokemonCatalogClient,
+    is_card_legal_in_format,
+    validate_pokemon_deck,
+)
 from card_tcg_ia.plugins.pokemon.trainers_and_mechanics import (
     TRAINER_SUBTYPES,
     apply_special_condition,
@@ -53,12 +60,23 @@ class PokemonTCGPlugin(TCGPlugin):
         "end": "Chequeo Pokémon",
     }
 
-    def __init__(self, event_bus: EventBus | None = None, bench_limit: int = 5, prize_count: int = 6) -> None:
+    def __init__(
+        self,
+        event_bus: EventBus | None = None,
+        bench_limit: int = 5,
+        prize_count: int = 6,
+    ) -> None:
         self.event_bus = event_bus
         self.bench_limit = bench_limit
         self.prize_count = prize_count
 
-    def _emit(self, event_bus: EventBus | None, event_type: str, actor_id: str | None, payload: dict[str, Any]) -> None:
+    def _emit(
+        self,
+        event_bus: EventBus | None,
+        event_type: str,
+        actor_id: str | None,
+        payload: dict[str, Any],
+    ) -> None:
         bus = event_bus or self.event_bus
         if bus is not None:
             bus.publish(GameEvent(event_type=event_type, actor_id=actor_id, payload=payload))
@@ -264,6 +282,7 @@ class PokemonTCGPlugin(TCGPlugin):
             return None
         deck = player.zones["deck"]
         if not deck.cards:
+            player.resources["deck_out"] = 1
             winner_id = next((pid for pid in state.players if pid != player_id), None)
             self._emit(
                 event_bus,
@@ -407,19 +426,20 @@ class PokemonTCGPlugin(TCGPlugin):
         if subtype not in TRAINER_SUBTYPES:
             return False
 
-        # Reglas de Partidario (Supporter): máx 1 por turno y prohibido en turno 1 global
         if subtype == "supporter":
             if state.turn == 1:
                 return False
             if int(player.resources.get("supporter_played_turn", 0)) == state.turn:
                 return False
 
-        # Reglas de Estadio (Stadium): máx 1 por turno y no duplicar nombre del estadio activo
         if subtype == "stadium":
             if int(player.resources.get("stadium_played_turn", 0)) == state.turn:
                 return False
             current_stadium = get_active_stadium(state)
-            if current_stadium is not None and current_stadium.name.strip().lower() == card.name.strip().lower():
+            if (
+                current_stadium is not None
+                and current_stadium.name.strip().lower() == card.name.strip().lower()
+            ):
                 return False
 
             hand.cards.pop(idx)
@@ -434,7 +454,6 @@ class PokemonTCGPlugin(TCGPlugin):
             )
             return True
 
-        # Reglas de Herramienta Pokémon (Tool): se adjunta a un Pokémon propio sin herramienta previa
         if subtype == "tool":
             if not target_pokemon_id:
                 return False
@@ -457,7 +476,6 @@ class PokemonTCGPlugin(TCGPlugin):
             )
             return True
 
-        # Item o Supporter: retiramos la carta de la mano antes de resolver (ej. Investigación de Profesores)
         rival_id = target_player_id or next((pid for pid in state.players if pid != player_id), "")
         rival = state.players.get(rival_id)
         played_card = hand.cards.pop(idx)
@@ -580,7 +598,9 @@ class PokemonTCGPlugin(TCGPlugin):
 
         hand.cards.pop(evo_idx)
         evo_card.metadata["damage"] = int(base_pokemon.metadata.get("damage", 0))
-        evo_card.metadata["attached_energies"] = list(base_pokemon.metadata.get("attached_energies", []))
+        evo_card.metadata["attached_energies"] = list(
+            base_pokemon.metadata.get("attached_energies", [])
+        )
         evo_card.metadata["attached_tool"] = base_pokemon.metadata.get("attached_tool")
         prev_stack = list(base_pokemon.metadata.get("evolution_stack", []))
         base_copy = base_pokemon.model_dump()
@@ -695,6 +715,7 @@ class PokemonTCGPlugin(TCGPlugin):
         attack_index: int = 0,
         coin_flip: bool | None = None,
         event_bus: EventBus | None = None,
+        preferred_bench_id: str | None = None,
     ) -> int:
         if state.active_player_id != attacker_player_id:
             return 0
@@ -729,7 +750,6 @@ class PokemonTCGPlugin(TCGPlugin):
 
         state.phase = "attack"
 
-        # Chequeo de Confusión: si sale cruz (False), el atacante recibe 30 de daño y el ataque falla
         if "confused" in conditions:
             heads = toss_coin(coin_flip)
             if not heads:
@@ -740,7 +760,13 @@ class PokemonTCGPlugin(TCGPlugin):
                     attacker_player_id,
                     {"pokemon": atk_mon.name, "damage": 30},
                 )
-                self._check_knockout(state, attacker_player_id, defender_player_id, event_bus=event_bus)
+                self._check_knockout(
+                    state,
+                    attacker_player_id,
+                    defender_player_id,
+                    event_bus=event_bus,
+                    preferred_bench_id=preferred_bench_id,
+                )
                 return 0
 
         base_damage = max(0, int(attack_info.get("damage", 0)))
@@ -777,7 +803,13 @@ class PokemonTCGPlugin(TCGPlugin):
             },
         )
 
-        self._check_knockout(state, defender_player_id, attacker_player_id, event_bus=event_bus)
+        self._check_knockout(
+            state,
+            defender_player_id,
+            attacker_player_id,
+            event_bus=event_bus,
+            preferred_bench_id=preferred_bench_id,
+        )
         return final_damage
 
     def apply_pokemon_checkup(
@@ -785,6 +817,7 @@ class PokemonTCGPlugin(TCGPlugin):
         state: GameState,
         coin_flip: bool | None = None,
         event_bus: EventBus | None = None,
+        preferred_bench_id: str | None = None,
     ) -> None:
         """Chequeo Pokémon entre turnos: Veneno, Quemadura (+moneda), Dormido (+moneda) y Parálisis."""
         ending_player_id = state.active_player_id
@@ -831,12 +864,94 @@ class PokemonTCGPlugin(TCGPlugin):
                     },
                 )
                 rival_id = next((other for other in player_ids if other != pid), pid)
-                self._check_knockout(state, pid, rival_id, event_bus=event_bus)
+                self._check_knockout(
+                    state,
+                    pid,
+                    rival_id,
+                    event_bus=event_bus,
+                    preferred_bench_id=preferred_bench_id,
+                )
+
+    def check_victory(self, state: GameState) -> tuple[PlayerState | None, str | None]:
+        """Evalúa victoria por premios agotados, rival sin Pokémon o deck out en robo."""
+        player_ids = list(state.players.keys())
+        has_any_prizes_in_zones = any(
+            len(state.players[pid].zones["prizes"].cards) > 0
+            for pid in player_ids
+            if state.players[pid].zones.get("prizes") is not None
+        )
+
+        if has_any_prizes_in_zones:
+            for pid in player_ids:
+                player = state.players[pid]
+                prizes_zone = player.zones.get("prizes")
+                remaining_prizes = (
+                    len(prizes_zone.cards)
+                    if prizes_zone is not None
+                    else int(player.resources.get("prizes_remaining", self.prize_count))
+                )
+                if remaining_prizes == 0:
+                    return player, "all_prizes_taken"
+
+        for pid in player_ids:
+            rival = state.players[pid]
+            active_cards = rival.zones.get("active").cards if rival.zones.get("active") else []
+            bench_cards = rival.zones.get("bench").cards if rival.zones.get("bench") else []
+            if not active_cards and not bench_cards:
+                winner_id = next((other for other in player_ids if other != pid), None)
+                if winner_id:
+                    return state.players[winner_id], "no_pokemon_in_play"
+
+        for pid in player_ids:
+            player = state.players[pid]
+            deck_zone = player.zones.get("deck")
+            deck_empty = deck_zone is not None and len(deck_zone.cards) == 0
+            out_flag = int(player.resources.get("deck_out", 0)) > 0
+            if out_flag or (
+                state.turn > 1
+                and state.phase == "draw"
+                and state.active_player_id == pid
+                and deck_empty
+            ):
+                winner_id = next((other for other in player_ids if other != pid), None)
+                if winner_id:
+                    return state.players[winner_id], "deck_out"
+
+        return None, None
+
+    def advance_turn(
+        self,
+        state: GameState,
+        coin_flip: bool | None = None,
+        event_bus: EventBus | None = None,
+    ) -> GameState:
+        """Ejecuta el chequeo entre turnos y pasa al siguiente jugador incrementando el turno."""
+        self.apply_pokemon_checkup(state=state, coin_flip=coin_flip, event_bus=event_bus)
+        player_ids = list(state.players.keys())
+        if player_ids:
+            curr_idx = (
+                player_ids.index(state.active_player_id)
+                if state.active_player_id in player_ids
+                else 0
+            )
+            next_idx = (curr_idx + 1) % len(player_ids)
+            state.active_player_id = player_ids[next_idx]
+        state.turn += 1
+        state.phase = "draw"
+        self._emit(
+            event_bus,
+            "TURN_STARTED",
+            state.active_player_id,
+            {"turn": state.turn, "active_player_id": state.active_player_id, "phase": state.phase},
+        )
+        return state
 
     # -------------------------------------------------------------------------
     # Soporte interno: búsqueda, KO, descarte de herramientas y premios múltiples
     # -------------------------------------------------------------------------
-    def _locate_in_play_pokemon(self, player: PlayerState, pokemon_id: str) -> tuple[str | None, int | None, Card | None]:
+    def _locate_in_play_pokemon(
+        self, player: PlayerState, pokemon_id: str
+    ) -> tuple[str | None, int | None, Card | None]:
         for zname in ("active", "bench"):
             zone = player.zones.get(zname)
             if zone is None:
@@ -856,6 +971,7 @@ class PokemonTCGPlugin(TCGPlugin):
         owner_id: str,
         credited_attacker_id: str,
         event_bus: EventBus | None = None,
+        preferred_bench_id: str | None = None,
     ) -> bool:
         owner = state.players[owner_id]
         attacker = state.players[credited_attacker_id]
@@ -914,7 +1030,19 @@ class PokemonTCGPlugin(TCGPlugin):
         )
 
         if owner.zones["bench"].cards:
-            promoted = owner.zones["bench"].cards.pop(0)
+            promo_idx = 0
+            if preferred_bench_id:
+                found_idx = next(
+                    (
+                        i
+                        for i, c in enumerate(owner.zones["bench"].cards)
+                        if c.card_id == preferred_bench_id
+                    ),
+                    None,
+                )
+                if found_idx is not None:
+                    promo_idx = found_idx
+            promoted = owner.zones["bench"].cards.pop(promo_idx)
             active_zone.cards.append(promoted)
 
         if attacker.resources["prizes_remaining"] <= 0:
@@ -933,12 +1061,6 @@ class PokemonTCGPlugin(TCGPlugin):
             )
         return True
 
-from card_tcg_ia.plugins.pokemon.catalog import (
-    DeckValidationResult,
-    PokemonCatalogClient,
-    is_card_legal_in_format,
-    validate_pokemon_deck,
-)
 
 __all__ = [
     "DeckValidationResult",

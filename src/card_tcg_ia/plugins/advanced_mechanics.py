@@ -1,4 +1,7 @@
-﻿from typing import Any
+﻿from __future__ import annotations
+
+from typing import Any
+
 from card_tcg_ia.core.events import EventBus, GameEvent
 from card_tcg_ia.core.models import Card, GameState, PlayerState, Zone
 
@@ -240,6 +243,8 @@ class AdvancedDuelMechanics:
         if card is None:
             return False
         if card.metadata.get("summoned_turn") == state.turn:
+            return False
+        if card.metadata.get("attacked_turn") == state.turn:
             return False
         if card.metadata.get("position_changed_turn") == state.turn:
             return False

@@ -1,8 +1,15 @@
+from __future__ import annotations
+
 from typing import Any, Callable
+
 from card_tcg_ia.core.events import EventBus, GameEvent
 from card_tcg_ia.core.models import Card, GameState
 
 EffectHandler = Callable[[GameState, str, Card, dict[str, Any], EventBus | None], bool]
+
+
+def _is_token_card(card: Card) -> bool:
+    return card.card_type.lower() == "token" or bool(card.metadata.get("is_token"))
 
 
 class CardEffectRegistry:
@@ -13,12 +20,14 @@ class CardEffectRegistry:
         self._register_builtin_effects()
 
     def register(self, key: str, handler: EffectHandler) -> None:
-        self._handlers[key.lower()] = handler
+        if not key or not key.strip():
+            raise ValueError("La clave del efecto no puede estar vacía.")
+        self._handlers[key.strip().lower()] = handler
 
     def get(self, key: str | None) -> EffectHandler | None:
         if not key:
             return None
-        return self._handlers.get(key.lower())
+        return self._handlers.get(str(key).strip().lower())
 
     def execute(
         self,
@@ -56,8 +65,10 @@ class CardEffectRegistry:
         self.register("draw_cards", self._effect_draw_cards)
         self.register("boost_atk", self._effect_boost_atk)
         self.register("destroy_target", self._effect_destroy_target)
+        self.register("banish_target", self._effect_banish_target)
         self.register("gain_lp", self._effect_gain_lp)
         self.register("revive_from_graveyard", self._effect_revive_from_graveyard)
+        self.register("mill_cards", self._effect_mill_cards)
 
     @staticmethod
     def _effect_draw_cards(
@@ -124,19 +135,41 @@ class CardEffectRegistry:
         if not target_id:
             return False
         for pid, pstate in state.players.items():
-            for zname in ("field", "spell_trap_zone", "field_spell"):
+            for zname in ("field", "extra_monster_zone", "spell_trap_zone", "field_spell"):
                 zone = pstate.zones.get(zname)
                 if not zone:
                     continue
                 for idx, c in enumerate(zone.cards):
                     if c.card_id == target_id:
                         removed = zone.cards.pop(idx)
-                        is_token = removed.card_type.lower() == "token" or bool(
-                            removed.metadata.get("is_token")
-                        )
                         gy = pstate.zones.get("graveyard")
-                        if gy is not None and not is_token:
+                        if gy is not None and not _is_token_card(removed):
                             gy.cards.append(removed)
+                        return True
+        return False
+
+    @staticmethod
+    def _effect_banish_target(
+        state: GameState,
+        player_id: str,
+        card: Card,
+        ctx: dict[str, Any],
+        event_bus: EventBus | None,
+    ) -> bool:
+        target_id = ctx.get("target_card_id")
+        if not target_id:
+            return False
+        for pid, pstate in state.players.items():
+            for zname in ("field", "extra_monster_zone", "spell_trap_zone", "field_spell", "graveyard"):
+                zone = pstate.zones.get(zname)
+                if not zone:
+                    continue
+                for idx, c in enumerate(zone.cards):
+                    if c.card_id == target_id:
+                        removed = zone.cards.pop(idx)
+                        banished = pstate.zones.get("banished")
+                        if banished is not None and not _is_token_card(removed):
+                            banished.cards.append(removed)
                         return True
         return False
 
@@ -175,6 +208,34 @@ class CardEffectRegistry:
         if idx is None:
             return False
         revived = gy.cards.pop(idx)
-        revived.position = ctx.get("position", "ATK")
+        pos = ctx.get("position", "ATK")
+        revived.position = pos if pos in ("ATK", "DEF") else "ATK"
         field_zone.cards.append(revived)
         return True
+
+    @staticmethod
+    def _effect_mill_cards(
+        state: GameState,
+        player_id: str,
+        card: Card,
+        ctx: dict[str, Any],
+        event_bus: EventBus | None,
+    ) -> bool:
+        count = max(1, int(ctx.get("count", card.metadata.get("mill_count", 1))))
+        target_pid = str(ctx.get("target_player_id") or player_id)
+        target_player = state.players.get(target_pid)
+        if target_player is None:
+            return False
+        deck = target_player.zones.get("deck")
+        gy = target_player.zones.get("graveyard")
+        if deck is None or gy is None:
+            return False
+        milled = 0
+        for _ in range(count):
+            if not deck.cards:
+                break
+            moved = deck.cards.pop(0)
+            if not _is_token_card(moved):
+                gy.cards.append(moved)
+            milled += 1
+        return milled > 0

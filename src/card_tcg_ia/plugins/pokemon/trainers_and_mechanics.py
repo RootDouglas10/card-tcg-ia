@@ -3,7 +3,6 @@
 import random
 from typing import Any
 
-from card_tcg_ia.core.events import EventBus
 from card_tcg_ia.core.models import Card, GameState, PlayerState
 
 TRAINER_SUBTYPES = {"item", "supporter", "stadium", "tool"}
@@ -151,6 +150,7 @@ def resolve_trainer_effect(
         old_active = active_zone.cards[0]
         old_active.metadata["special_conditions"] = []
         new_active = bench_zone.cards.pop(b_idx)
+        new_active.metadata["special_conditions"] = []
         active_zone.cards[0] = new_active
         bench_zone.cards.append(old_active)
         return {"effect": "switch_active", "new_active": new_active.name}
@@ -168,60 +168,31 @@ def resolve_trainer_effect(
         old_rival_active = r_active.cards[0]
         old_rival_active.metadata["special_conditions"] = []
         pulled = r_bench.cards.pop(b_idx)
+        pulled.metadata["special_conditions"] = []
         r_active.cards[0] = pulled
         r_bench.cards.append(old_rival_active)
         return {"effect": "gust_bench", "pulled_pokemon": pulled.name}
 
-    return {"effect": effect}
-
-def check_victory(self, state: GameState) -> tuple[PlayerState | None, str | None]:
-        """Evalúa victoria por premios agotados o rival sin Pokémon en activo ni en banca."""
-        player_ids = list(state.players.keys())
-        for pid in player_ids:
-            player = state.players[pid]
-            prizes_zone = player.zones.get("prizes")
-            remaining_prizes = (
-                len(prizes_zone.cards)
-                if prizes_zone is not None
-                else int(player.resources.get("prizes_remaining", self.prize_count))
-            )
-            if remaining_prizes == 0:
-                return player, "all_prizes_taken"
-
-        for pid in player_ids:
-            rival = state.players[pid]
-            active_cards = rival.zones.get("active").cards if rival.zones.get("active") else []
-            bench_cards = rival.zones.get("bench").cards if rival.zones.get("bench") else []
-            if not active_cards and not bench_cards:
-                winner_id = next((other for other in player_ids if other != pid), None)
-                if winner_id:
-                    return state.players[winner_id], "no_pokemon_in_play"
-
-        return None, None
-
-def advance_turn(
-        self,
-        state: GameState,
-        coin_flip: bool | None = None,
-        event_bus: EventBus | None = None,
-    ) -> GameState:
-        """Ejecuta el chequeo entre turnos y pasa al siguiente jugador incrementando el turno."""
-        self.apply_pokemon_checkup(state=state, coin_flip=coin_flip, event_bus=event_bus)
-        player_ids = list(state.players.keys())
-        if player_ids:
-            curr_idx = (
-                player_ids.index(state.active_player_id)
-                if state.active_player_id in player_ids
-                else 0
-            )
-            next_idx = (curr_idx + 1) % len(player_ids)
-            state.active_player_id = player_ids[next_idx]
-        state.turn += 1
-        state.phase = "draw"
-        self._emit(
-            event_bus,
-            "TURN_STARTED",
-            state.active_player_id,
-            {"turn": state.turn, "active_player_id": state.active_player_id, "phase": state.phase},
+    if effect == "search_deck_to_hand":
+        deck = player.zones.get("deck")
+        hand = player.zones.get("hand")
+        if deck is None or hand is None:
+            return None
+        target_name = str(card.metadata.get("target_name") or "").strip().lower()
+        target_type = str(card.metadata.get("target_card_type") or "").strip().lower()
+        found_idx = next(
+            (
+                i
+                for i, c in enumerate(deck.cards)
+                if (target_name and c.name.strip().lower() == target_name)
+                or (not target_name and target_type and c.card_type.lower() == target_type)
+            ),
+            None,
         )
-        return state
+        if found_idx is None:
+            return None
+        picked = deck.cards.pop(found_idx)
+        hand.cards.append(picked)
+        return {"effect": "search_deck_to_hand", "card_id": picked.card_id, "card_name": picked.name}
+
+    return {"effect": effect}

@@ -161,6 +161,30 @@ class PokemonCatalogClient:
             "cleared_cache_files": cleared_files,
         }
 
+    def sync_latest(
+        self,
+        standard_only: bool = False,
+        page_size: int = 25,
+        force_refresh: bool = True,
+    ) -> dict[str, Any]:
+        """Sincroniza expansiones recientes y una página inicial de cartas en caché local."""
+        sync_status = self.sync_if_updated()
+        sets = self.list_sets(standard_only=standard_only, force_refresh=force_refresh)
+        cards = self.search_cards(
+            format_legality="standard" if standard_only else None,
+            page=1,
+            page_size=page_size,
+            force_refresh=force_refresh,
+        )
+        latest_set = sets[0] if sets else {}
+        return {
+            **sync_status,
+            "sets_count": len(sets),
+            "latest_set_id": str(latest_set.get("set_id", "")),
+            "latest_set_name": str(latest_set.get("name", "")),
+            "cards_synced": len(cards),
+        }
+
     def list_sets(self, standard_only: bool = False, force_refresh: bool = False) -> list[dict[str, Any]]:
         """Devuelve expansiones (sets) normalizadas con serie, total de cartas y legalidades."""
         params: dict[str, Any] = {"orderBy": "-releaseDate"}

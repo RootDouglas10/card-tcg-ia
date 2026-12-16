@@ -1,4 +1,4 @@
-![Card TCG IA Banner](assets/banner.png)
+![Card TCG IA Banner](assets/banner.jpg)
 
 # Card TCG IA — Multi-TCG AI & Duel Engine
 

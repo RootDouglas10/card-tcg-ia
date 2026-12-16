@@ -1,0 +1,122 @@
+name: card-tcg-ia
+
+services:
+  db:
+    image: postgres:17-alpine
+    container_name: card_tcg_db
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-tcg_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tcg_secret_password_2026}
+      POSTGRES_DB: ${POSTGRES_DB:-card_tcg_ia}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    networks:
+      - tcg_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-tcg_admin} -d ${POSTGRES_DB:-card_tcg_ia}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: card_tcg_redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - tcg_network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    container_name: card_tcg_api
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-tcg_admin}:${POSTGRES_PASSWORD:-tcg_secret_password_2026}@db:5432/${POSTGRES_DB:-card_tcg_ia}
+      REDIS_URL: redis://redis:6379/0
+      CATALOG_CACHE_DIR: /app/.cache
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    volumes:
+      - ./src:/app/src
+      - ./tests:/app/tests
+      - catalog_cache:/app/.cache
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - tcg_network
+    command: ["uvicorn", "card_tcg_ia.api.app:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+
+  # Servicio bajo demanda para jugar en consola interactiva o correr pytest
+  cli:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    container_name: card_tcg_cli
+    profiles:
+      - tools
+    stdin_open: true
+    tty: true
+    env_file:
+      - .env
+    volumes:
+      - ./src:/app/src
+      - ./tests:/app/tests
+      - catalog_cache:/app/.cache
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - tcg_network
+    command: ["python", "src/card_tcg_ia/main.py"]
+
+  # Reservado bajo perfil 'frontend' hasta que iniciemos el desarrollo web
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.dev
+    container_name: card_tcg_frontend
+    profiles:
+      - frontend
+    ports:
+      - "${FRONTEND_PORT:-3000}:3000"
+    environment:
+      VITE_API_BASE_URL: http://localhost:${APP_PORT:-8000}
+    depends_on:
+      - api
+    networks:
+      - tcg_network
+
+networks:
+  tcg_network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+  catalog_cache:

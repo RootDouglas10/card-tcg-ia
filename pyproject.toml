@@ -9,8 +9,12 @@ description = "Motor multi-TCG asistido por IA con narrativa y ritmo estilo anim
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "rich>=13.7.0",
-    "pydantic>=2.6.0",
+    "pydantic>=2.9.0",
+    "rich>=13.9.0",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "psycopg[binary]>=3.2.0",
+    "redis>=5.2.0",
 ]
 
 [project.optional-dependencies]
@@ -22,4 +26,5 @@ dev = [
 where = ["src"]
 
 [tool.pytest.ini_options]
+pythonpath = ["src"]
 testpaths = ["tests"]

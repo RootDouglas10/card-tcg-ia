@@ -38,6 +38,9 @@ class HeuristicStrategist(BaseStrategist):
         if state.tcg_id == "pokemon":
             return self._suggest_pokemon_move(state, player)
 
+        if state.tcg_id == "magic":
+            return self._suggest_magic_move(state, player)
+
         return self._suggest_duel_move(state, player)
 
     def _suggest_duel_move(self, state: GameState, player: PlayerState) -> MoveSuggestion:
@@ -180,4 +183,120 @@ class HeuristicStrategist(BaseStrategist):
             player_id=player_id,
             reason="Sin jugadas adicionales óptimas en este turno.",
             confidence=0.75,
+        )
+
+    def _suggest_magic_move(self, state: GameState, player: PlayerState) -> MoveSuggestion:
+        player_id = player.player_id
+        hand_cards = player.zones["hand"].cards if "hand" in player.zones else []
+        battlefield_cards = player.zones["battlefield"].cards if "battlefield" in player.zones else []
+        library_cards = player.zones["library"].cards if "library" in player.zones else []
+
+        # 1. Fase inicial (beginning): robar si hay cartas en biblioteca o avanzar a fase principal
+        if state.phase == "beginning":
+            if library_cards and int(player.resources.get("drawn_turn", 0)) != state.turn:
+                return MoveSuggestion(
+                    action_type="DRAW_CARD",
+                    player_id=player_id,
+                    reason="Robar carta en el paso de robo de la fase inicial.",
+                    confidence=0.92,
+                )
+            return MoveSuggestion(
+                action_type="ADVANCE_PHASE",
+                player_id=player_id,
+                reason="Avanzar desde la fase inicial hacia la fase principal precombate.",
+                confidence=0.85,
+            )
+
+        is_main_phase = state.phase in ("precombat_main", "postcombat_main", "main")
+        lands_on_board = [c for c in battlefield_cards if c.card_type == "land" and not c.metadata.get("tapped")]
+        available_mana = int(player.resources.get("mana_available", len(lands_on_board)))
+
+        # 2. En fase principal: bajar tierra si aún no se jugó tierra este turno
+        if is_main_phase:
+            lands_in_hand = [c for c in hand_cards if c.card_type == "land"]
+            if lands_in_hand and int(player.resources.get("land_played_turn", 0)) != state.turn:
+                land = lands_in_hand[0]
+                return MoveSuggestion(
+                    action_type="PLAY_LAND",
+                    player_id=player_id,
+                    card_id=land.card_id,
+                    reason=f"Jugar tierra '{land.name}' para desarrollar la base de maná.",
+                    confidence=0.95,
+                )
+
+            # 3. Lanzar el mejor hechizo pagable en fase principal (criaturas, conjuros, artefactos, etc.)
+            castable_spells = [
+                c
+                for c in hand_cards
+                if c.card_type != "land" and int(c.metadata.get("cmc", c.level)) <= available_mana
+            ]
+            if castable_spells:
+                best_spell = max(
+                    castable_spells,
+                    key=lambda c: (int(c.metadata.get("cmc", c.level)), c.atk),
+                )
+                return MoveSuggestion(
+                    action_type="CAST_SPELL",
+                    player_id=player_id,
+                    card_id=best_spell.card_id,
+                    reason=f"Lanzar '{best_spell.name}' aprovechando {available_mana} de maná disponible.",
+                    confidence=0.88,
+                )
+
+        # 4. Fase de combate: atacar con criaturas enderezadas sin mareo de invocación
+        if state.phase == "combat":
+            ready_creatures = [
+                c
+                for c in battlefield_cards
+                if c.card_type == "creature"
+                and not c.metadata.get("tapped", False)
+                and (
+                    c.metadata.get("haste", False)
+                    or int(c.metadata.get("entered_turn", 0)) < state.turn
+                )
+                and c.atk > 0
+            ]
+            if ready_creatures:
+                attacker = max(ready_creatures, key=lambda c: c.atk)
+                opponent_id = next((pid for pid in state.players if pid != player_id), None)
+                return MoveSuggestion(
+                    action_type="DECLARE_ATTACKERS",
+                    player_id=player_id,
+                    card_id=attacker.card_id,
+                    target_id=opponent_id,
+                    reason=f"Declarar ataque con '{attacker.name}' (Fuerza {attacker.atk}).",
+                    confidence=0.86,
+                )
+
+        # 5. Respuesta con instantáneos si hay maná disponible
+        instants = [
+            c
+            for c in hand_cards
+            if c.card_type == "instant" and int(c.metadata.get("cmc", c.level)) <= available_mana
+        ]
+        if instants and state.phase in ("combat", "ending"):
+            inst = instants[0]
+            opponent_id = next((pid for pid in state.players if pid != player_id), None)
+            return MoveSuggestion(
+                action_type="CAST_INSTANT",
+                player_id=player_id,
+                card_id=inst.card_id,
+                target_id=opponent_id,
+                reason=f"Lanzar instantáneo '{inst.name}' con ventana de prioridad abierta.",
+                confidence=0.82,
+            )
+
+        if state.phase != "ending":
+            return MoveSuggestion(
+                action_type="ADVANCE_PHASE",
+                player_id=player_id,
+                reason=f"Avanzar desde la fase '{state.phase}' a la siguiente fase del turno.",
+                confidence=0.78,
+            )
+
+        return MoveSuggestion(
+            action_type="END_TURN",
+            player_id=player_id,
+            reason="Ceder el turno al finalizar el paso de limpieza.",
+            confidence=0.9,
         )

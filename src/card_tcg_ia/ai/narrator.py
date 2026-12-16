@@ -73,6 +73,16 @@ class AnimeNarrator:
             "PRIZE_TAKEN",
             "SPECIAL_CONDITION_DAMAGE",
             "CONFUSION_SELF_DAMAGE",
+            # Magic: The Gathering
+            "magic_game_initialized",
+            "magic_mana_added",
+            "magic_stack_pushed",
+            "magic_stack_resolved",
+            "magic_phase_advanced",
+            "magic_priority_passed",
+            "magic_attackers_declared",
+            "magic_blockers_declared",
+            "magic_combat_resolved",
         ):
             self.event_bus.subscribe(event_type, self._handle_event)
 
@@ -106,6 +116,115 @@ class AnimeNarrator:
                 headline=headline,
                 body=body,
                 tags=["fin", "victoria", reason],
+            )
+
+        # --- Eventos de Magic: The Gathering ---
+        if event.event_type == "magic_game_initialized":
+            phase = str(payload.get("phase", "beginning")).upper()
+            step = str(payload.get("step", "untap")).upper()
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline="¡DUELO DE PLANESWALKERS INICIADO!",
+                body=f"Las líneas ley despiertan en {phase} ({step}). ¡{actor} toma la prioridad inicial!",
+                tags=["magic", "setup"],
+            )
+
+        if event.event_type == "magic_mana_added":
+            pid = payload.get("player_id", actor)
+            mana = payload.get("mana") or {}
+            mana_desc = ", ".join(f"{amt}{col}" for col, amt in mana.items() if amt > 0) or "maná"
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline="¡CANALIZACIÓN DE MANÁ!",
+                body=f"{pid} extrae energía de la tierra y añade {mana_desc} a su reserva de maná.",
+                tags=["magic", "mana"],
+            )
+
+        if event.event_type == "magic_stack_pushed":
+            name = payload.get("name", "un hechizo")
+            kind = str(payload.get("kind", "spell")).upper()
+            depth = payload.get("stack_depth", 1)
+            ctrl = payload.get("controller_id", actor)
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline=f"¡A LA PILA ({kind}) — NIVEL {depth}!",
+                body=f"¡{ctrl} lanza {name} a la Pila! ¿Habrá respuesta antes de que se resuelva?",
+                tags=["magic", "stack"],
+            )
+
+        if event.event_type == "magic_stack_resolved":
+            name = payload.get("name", "el hechizo")
+            rem = payload.get("remaining_stack", 0)
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline=f"¡SE RESUELVE {str(name).upper()}!",
+                body=f"{name} se resuelve desde el tope de la Pila (elementos restantes en pila: {rem}).",
+                tags=["magic", "resolucion"],
+            )
+
+        if event.event_type == "magic_phase_advanced":
+            turn = payload.get("turn", "?")
+            phase = str(payload.get("phase", "")).upper()
+            step = str(payload.get("step", "")).upper()
+            active = payload.get("active_player_id", actor)
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline=f"TURNO {turn} — {phase} ({step})",
+                body=f"La reserva de maná se disipa y la partida avanza a {phase} con prioridad para {active}.",
+                tags=["magic", "fase"],
+            )
+        if event.event_type == "magic_priority_passed":
+            pid = payload.get("player_id", actor)
+            nxt = payload.get("next_priority_player_id", "el rival")
+            all_passed = bool(payload.get("all_passed", False))
+            estado = "todos pasaron y se resuelve la pila" if all_passed else f"prioridad pasa a {nxt}"
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline="¡PASE DE PRIORIDAD!",
+                body=f"{pid} cede la prioridad ({estado}).",
+                tags=["magic", "prioridad"],
+            )
+
+        if event.event_type == "magic_attackers_declared":
+            atkers = payload.get("attacker_ids") or []
+            active = payload.get("active_player_id", actor)
+            lista = ", ".join(str(x) for x in atkers) if atkers else "ninguna criatura"
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline="¡DECLARACIÓN DE ATACANTES!",
+                body=f"¡{active} lanza al ataque a: {lista}!",
+                tags=["magic", "combate", "atacantes"],
+            )
+
+        if event.event_type == "magic_blockers_declared":
+            blk_map = payload.get("blockers") or {}
+            total_blk = sum(len(v) for v in blk_map.values() if isinstance(v, list))
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline="¡DECLARACIÓN DE BLOQUEADORES!",
+                body=f"La defensa se organiza en el campo con {total_blk} bloqueador(es) asignado(s).",
+                tags=["magic", "combate", "bloqueadores"],
+            )
+
+        if event.event_type == "magic_combat_resolved":
+            dmg_map = payload.get("damage_to_defenders") or {}
+            destroyed = payload.get("destroyed_card_ids") or []
+            dmg_txt = ", ".join(f"{k}: {v} daño" for k, v in dmg_map.items() if v > 0) or "sin daño directo a vidas"
+            dest_txt = f" Criaturas destruidas: {len(destroyed)}." if destroyed else ""
+            return NarrationLine(
+                event_type=event.event_type,
+                style=self.style,
+                headline="¡DAÑO DE COMBATE RESUELTO!",
+                body=f"Choque resuelto ({dmg_txt}).{dest_txt}",
+                tags=["magic", "combate", "resolucion"],
             )
 
         # --- Eventos de Pokémon TCG ---

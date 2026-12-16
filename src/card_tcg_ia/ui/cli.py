@@ -2,6 +2,7 @@ from rich.console import Console
 from rich.panel import Panel
 from card_tcg_ia.ai.narrator import NarrationLine
 from card_tcg_ia.core.models import GameState
+from typing import Any
 
 
 class DuelCLI:
@@ -29,6 +30,17 @@ class DuelCLI:
             f"[bold]Turno:[/bold] {state.turn} | [bold]Fase:[/bold] {state.phase} | [bold]Turno de:[/bold] {active_name}",
         ]
         for pid, player in state.players.items():
+            if state.tcg_id == "magic":
+                lib_count = len(player.zones["library"].cards) if "library" in player.zones else 0
+                hand_count = len(player.zones["hand"].cards) if "hand" in player.zones else 0
+                bf_count = len(player.zones["battlefield"].cards) if "battlefield" in player.zones else 0
+                life = player.resources.get("life", 20)
+                lines.append(
+                    f"• [bold]{player.name}[/bold] ({pid}) [dim]Vidas: {life}[/dim] — "
+                    f"biblioteca={lib_count}, mano={hand_count}, campo={bf_count}"
+                )
+                continue
+
             deck_count = len(player.zones["deck"].cards) if "deck" in player.zones else 0
             hand_count = len(player.zones["hand"].cards) if "hand" in player.zones else 0
             field_count = len(player.zones["field"].cards) if "field" in player.zones else 0
@@ -47,3 +59,15 @@ class DuelCLI:
                 border_style="magenta",
             )
         )
+
+    def select_tcg_interactive(self, input_func: Any = input) -> Any:
+        """Muestra el selector inicial (1. Yu-Gi-Oh!, 2. Pokémon, 3. Magic) y devuelve el contexto cargado."""
+        from card_tcg_ia.core.tcg_selector import format_tcg_info_panel, load_tcg_context, prompt_tcg_selection
+
+        chosen = prompt_tcg_selection(input_func=input_func)
+        ctx = load_tcg_context(chosen.tcg_id)
+        if self.console is not None and Panel is not None:
+            self.console.print(Panel(format_tcg_info_panel(chosen), title=chosen.full_name, expand=False))
+        else:
+            print(format_tcg_info_panel(chosen))
+        return ctx

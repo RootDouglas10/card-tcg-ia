@@ -3,6 +3,12 @@ import re
 from pathlib import Path
 from typing import Any
 
+from card_tcg_ia.plugins.magic.catalog import MagicCatalogClient
+from card_tcg_ia.plugins.magic.rules_and_decks import (
+    DeckValidationResult as MagicDeckValidationResult,
+    get_starting_life_for_format,
+    validate_magic_deck,
+)
 from card_tcg_ia.plugins.pokemon.catalog import (
     DeckValidationResult,
     PokemonCatalogClient,
@@ -14,13 +20,14 @@ _PTCG_LIVE_SUFFIX_RE = re.compile(r"^(.+?)\s+([A-Z]{2,4}(?:-[A-Z]{2})?)\s+(\d+[A
 
 
 class PlayerHubService:
-    """Hub unificado multi-TCG: colección/mazos (YGO + Pokémon), catálogos, estadísticas y torneos."""
+    """Hub unificado multi-TCG: colección/mazos (YGO + Pokémon + Magic), catálogos, estadísticas y torneos."""
 
     def __init__(
         self,
         hub_dir: str | Path = ".cache/ygo/hub",
         catalog: YGOCatalogClient | None = None,
         pokemon_catalog: PokemonCatalogClient | None = None,
+        magic_catalog: MagicCatalogClient | None = None,
     ) -> None:
         self.hub_dir = Path(hub_dir)
         self.hub_dir.mkdir(parents=True, exist_ok=True)
@@ -28,6 +35,7 @@ class PlayerHubService:
         self.tournaments_file = self.hub_dir / "tournaments.json"
         self.catalog = catalog or YGOCatalogClient()
         self.pokemon_catalog = pokemon_catalog or PokemonCatalogClient()
+        self.magic_catalog = magic_catalog or MagicCatalogClient()
         self.data = self._load_profile()
         self.tournaments = self._load_tournaments()
 
@@ -157,7 +165,7 @@ class PlayerHubService:
         add_missing_to_collection: bool = True,
         tcg_id: str = "duel_monsters",
     ) -> dict[str, Any]:
-        """Importa listas de mazo tanto de Yu-Gi-Oh! ('3x Dark Magician') como de Pokémon TCG Live ('4 Pikachu ex SVI 57')."""
+        """Importa listas de mazo tanto de Yu-Gi-Oh! ('3x Dark Magician'), Pokémon ('4 Pikachu ex SVI 57') como de Magic."""
         entries: list[dict[str, Any]] = []
         section_headers = {"pokémon:", "pokemon:", "trainer:", "entrenador:", "energy:", "energía:", "total cards:"}
 
@@ -228,6 +236,34 @@ class PlayerHubService:
         self.data["match_history"].append(entry)
         self._save_profile()
         return entry
+
+    def record_magic_match_from_state(
+        self,
+        state: Any,
+        opponent: str,
+        won: bool,
+        tournament_id: str | None = None,
+        notes: str = "",
+    ) -> dict[str, Any]:
+        """Registra una partida de Magic en el historial incluyendo las vidas finales si están disponibles."""
+        life_summary = ""
+        players = getattr(state, "players", None)
+        if isinstance(players, dict):
+            parts = [
+                f"{p.name}={p.resources.get('life', 20)}"
+                for p in players.values()
+                if hasattr(p, "resources") and "life" in p.resources
+            ]
+            if parts:
+                life_summary = f"Vidas finales: {', '.join(parts)}"
+        combined_notes = f"{notes} | {life_summary}".strip(" |") if (notes or life_summary) else ""
+        return self.record_match(
+            opponent=opponent,
+            won=won,
+            tournament_id=tournament_id,
+            notes=combined_notes,
+            tcg_id="magic",
+        )
 
     def add_tournament_round(
         self,
@@ -322,7 +358,7 @@ class PlayerHubService:
         }
 
     def enrich_deck(self, deck_name: str, download_art: bool = False) -> list[dict[str, Any]]:
-        """Cruza las cartas del mazo con el catálogo correspondiente (YGOPRODeck o Pokémon TCG API)."""
+        """Cruza las cartas del mazo con el catálogo correspondiente (YGOPRODeck, Pokémon TCG API o Scryfall)."""
         deck = self.data.get("decks", {}).get(deck_name)
         if not deck:
             return []
@@ -351,6 +387,28 @@ class PlayerHubService:
                         "regulation_mark": card_obj.metadata.get("regulation_mark") if card_obj else None,
                         "image_url": (card_obj.metadata.get("images") or {}).get("small") if card_obj else None,
                         "local_image": img_path,
+                    }
+                )
+            return enriched
+
+        if deck_tcg == "magic":
+            for entry in deck.get("cards", []):
+                cname = entry.get("name", "")
+                try:
+                    card_data: dict[str, Any] | None = self.magic_catalog.get_card_by_name(cname)
+                except Exception:
+                    card_data = None
+                enriched.append(
+                    {
+                        "name": cname,
+                        "qty": entry.get("qty", 1),
+                        "tcg_id": "magic",
+                        "found_in_catalog": bool(card_data),
+                        "type": card_data.get("type_line") if card_data else "Desconocido",
+                        "mana_cost": card_data.get("mana_cost") if card_data else None,
+                        "cmc": card_data.get("cmc") if card_data else None,
+                        "power": card_data.get("power") if card_data else None,
+                        "toughness": card_data.get("toughness") if card_data else None,
                     }
                 )
             return enriched
@@ -395,6 +453,67 @@ class PlayerHubService:
                 for _ in range(qty):
                     expanded_cards.append(matches[0].model_copy(deep=True))
         return validate_pokemon_deck(expanded_cards, format_name=format_name)
+
+    def validate_hub_magic_deck(
+        self,
+        deck_name: str,
+        format_name: str = "standard",
+        commanders: list[str] | None = None,
+    ) -> MagicDeckValidationResult | None:
+        """Valida un mazo de Magic guardado en el Hub según el formato indicado."""
+        deck = self.data.get("decks", {}).get(deck_name)
+        if not deck or deck.get("tcg_id") != "magic":
+            return None
+        main_deck: list[str] = []
+        for entry in deck.get("cards", []):
+            cname = str(entry.get("name", "")).strip()
+            qty = max(1, int(entry.get("qty", 1)))
+            if cname:
+                main_deck.extend([cname] * qty)
+        return validate_magic_deck(
+            main_deck=main_deck,
+            format_name=format_name,
+            commanders=commanders,
+        )
+    
+    def sync_hub_magic_deck(
+        self, deck_name: str, force_refresh: bool = False
+    ) -> dict[str, Any]:
+        """Sincroniza todas las cartas únicas de un mazo de Magic desde Scryfall hacia la caché."""
+        deck = self.data.get("decks", {}).get(deck_name)
+        if not deck or deck.get("tcg_id") != "magic":
+            return {"synced": False, "reason": "deck_not_found_or_not_magic", "cards_synced": 0, "errors": []}
+
+        unique_names: list[str] = []
+        seen: set[str] = set()
+        for entry in deck.get("cards", []):
+            cname = str(entry.get("name", "")).strip()
+            key = cname.lower()
+            if cname and key not in seen:
+                seen.add(key)
+                unique_names.append(cname)
+
+        synced_count = 0
+        errors: list[dict[str, str]] = []
+        for cname in unique_names:
+            try:
+                self.magic_catalog.get_card_by_name(cname, force_refresh=force_refresh)
+                synced_count += 1
+            except Exception as exc:
+                errors.append({"name": cname, "error": str(exc)})
+
+        return {
+            "synced": len(errors) == 0,
+            "deck_name": deck_name,
+            "unique_cards": len(unique_names),
+            "cards_synced": synced_count,
+            "errors": errors,
+        }
+
+    def starting_life_for_magic_format(
+        self, format_name: str = "standard", multiplayer: bool = False
+    ) -> int:
+        return get_starting_life_for_format(format_name=format_name, multiplayer=multiplayer)
 
     def build_unified_overview(self, sync_db: bool = True) -> dict[str, Any]:
         """Devuelve en una sola estructura perfil, estadísticas, mazos, catálogos y torneos."""

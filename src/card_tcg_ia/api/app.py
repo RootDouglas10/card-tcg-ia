@@ -22,6 +22,12 @@ from card_tcg_ia.plugins.magic.scryfall_client import ScryfallCatalogClient
 from card_tcg_ia.plugins.pokemon.catalog import PokemonCatalogClient
 from card_tcg_ia.plugins.ygoprodeck_client import YGOProDeckClient
 
+# ============================================================================
+# CORS (Frontend Web :3000 / Vite :5173) + Router Multi-IA & Agentes MCP
+# ============================================================================
+from fastapi.middleware.cors import CORSMiddleware
+from card_tcg_ia.api.ai_router import build_ai_router
+
 settings = get_settings()
 
 app = FastAPI(
@@ -192,3 +198,32 @@ def sync_tcg_catalog(tcg_id: str, payload: SyncCatalogRequest) -> dict[str, Any]
         return {"tcg_id": "pokemon", "summary": client.sync_latest(force_refresh=payload.force_refresh)}
 
     raise HTTPException(status_code=400, detail=f"Catálogo para '{tcg_id}' no soportado.")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def _resolve_active_duel_for_ai(game_id: str):
+    session = _ACTIVE_SESSIONS.get(game_id)
+    if session is None:
+        return None
+    if isinstance(session, dict):
+        state = session.get("state")
+        narration = list(session.get("narration") or session.get("narration_log") or [])
+        return (state, narration) if state is not None else None
+    state = getattr(session, "state", None)
+    narration = list(getattr(session, "narration", getattr(session, "narration_log", [])) or [])
+    return (state, narration) if state is not None else None
+
+
+app.include_router(build_ai_router(session_resolver=_resolve_active_duel_for_ai))

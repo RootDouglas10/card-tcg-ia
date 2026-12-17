@@ -74,9 +74,9 @@ Card TCG IA is an independent project, not affiliated with, sponsored by, or end
 
 ### License
 
-- **Project source code is licensed under the MIT license included in the LICENSE file at the repository root.**
-- **This license grants no rights over third-party trademarks, logos, or official card artwork.**
-- **Contributions to the repository follow the MIT license applicable to the project.**
+- **Project source code, architecture, prompts, and documentation are publicly available on GitHub for non-commercial, personal, educational, and collaborative open-source use under the modified MIT terms in the `LICENSE` file at the repository root.**
+- **Commercial use, sale, sublicensing, paid SaaS/hosting, or monetization of the Software—in whole or in part—is prohibited without prior, express, and written authorization from Douglas López Fernández.**
+- **Contributions submitted to the repository are accepted under the terms of `LICENSE` while preserving original intellectual property rights and third-party rights over external trademarks, logos, and card artwork.**
 
 ### Key Layout
 

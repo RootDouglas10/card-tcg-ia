@@ -22,3 +22,40 @@ python -m venv .venv
 source .venv/bin/activate
 
 pip install -e ".[dev]"
+```
+
+### Configure Environment Variables
+- **Copy .env.example to .env and keep .env out of Git:**
+```bash
+cp .env.example .env
+```
+By default, the AI assistant runs safely with heuristic_local fallback when no external API key is set, or can use a free-tier key such as GEMINI_API_KEY without incurring costs.
+
+### Run the Test Suite Locally and in Docker
+- **Always run pytest before opening a pull request:**
+```bash
+pytest -q
+```
+If you have Docker running, also verify the containerized API runtime:
+```bash
+docker compose up -d --build
+docker compose exec api pytest -q
+```
+
+### Contribution Guidelines
+- **1)  Keep changes focused and modular: Scope pull requests to a clear feature, bug fix, plugin improvement, AI/MCP enhancement, or documentation update.**
+
+- **2)  Respect rules and token guardrails: Deterministic rule validation belongs in the TCG plugins and HeuristicStrategist; LLM/agent integrations must preserve structured output, fallback safety, and token budget discipline.**
+
+- **3)  Never commit secrets: Ensure .env, API keys, tokens, or local .cache/ artifacts are never staged or pushed.**
+
+- **4)  Add or update tests: Include unit or integration tests under tests/ for new behaviors and edge cases.**
+
+- **5)  Follow code style: Use clear type hints, clean Pydantic models, and descriptive commit messages (such as feat(ai): ..., fix(plugins): ..., docs: ...).**
+
+### Submitting a Pull Request
+- **1)  Fork the repository and create a feature or fix branch from master (e.g., git checkout -b feat/ai-tournament-analytics).**
+
+- **2)  Make your changes and run the full pytest suite.**
+
+- **3)  Push your branch to your fork and open a Pull Request describing what changed, why, and how it was verified.**

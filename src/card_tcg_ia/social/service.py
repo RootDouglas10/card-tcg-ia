@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
+from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
 from card_tcg_ia.social.models import (
@@ -37,7 +40,8 @@ _DEFAULT_EXPANSIONS: list[ExpansionSummaryItem] = [
 class SocialPlatformService:
     """Gestiona avatares, mazos, expansiones, carta favorita global, buscador universal, amigos/duelos, chat y campana."""
 
-    def __init__(self) -> None:
+    def __init__(self, state_file_path: str | Path | None = None) -> None:
+        self._state_path = Path(state_file_path) if state_file_path else None
         self._avatars: dict[str, str] = {}
         self._explicit_favorites: dict[str, GlobalFavoriteOrMostUsedCard] = {}
         self._decks: dict[str, list[DeckOverviewItem]] = {}
@@ -47,6 +51,53 @@ class SocialPlatformService:
         self._duel_invites: dict[str, dict] = {}
         self._chat_messages: list[ChatMessageItem] = []
         self._notifications: dict[str, list[NotificationItem]] = {}
+        if self._state_path and self._state_path.exists():
+            self._load_state()
+
+    def _save_state(self) -> None:
+        if not self._state_path:
+            return
+        self._state_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "avatars": self._avatars,
+            "explicit_favorites": {k: v.model_dump(mode="json") for k, v in self._explicit_favorites.items()},
+            "decks": {k: [d.model_dump(mode="json") for d in v] for k, v in self._decks.items()},
+            "expansions": {k: [e.model_dump(mode="json") for e in v] for k, v in self._expansions.items()},
+            "friends": {k: sorted(v) for k, v in self._friends.items()},
+            "friend_invites": self._friend_invites,
+            "duel_invites": self._duel_invites,
+            "chat_messages": [m.model_dump(mode="json") for m in self._chat_messages],
+            "notifications": {
+                k: [n.model_dump(mode="json") for n in v] for k, v in self._notifications.items()
+            },
+        }
+        self._state_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    def _load_state(self) -> None:
+        if not self._state_path or not self._state_path.exists():
+            return
+        raw = json.loads(self._state_path.read_text(encoding="utf-8"))
+        self._avatars = dict(raw.get("avatars", {}))
+        self._explicit_favorites = {
+            k: GlobalFavoriteOrMostUsedCard.model_validate(v)
+            for k, v in raw.get("explicit_favorites", {}).items()
+        }
+        self._decks = {
+            k: [DeckOverviewItem.model_validate(item) for item in v]
+            for k, v in raw.get("decks", {}).items()
+        }
+        self._expansions = {
+            k: [ExpansionSummaryItem.model_validate(item) for item in v]
+            for k, v in raw.get("expansions", {}).items()
+        }
+        self._friends = {k: set(v) for k, v in raw.get("friends", {}).items()}
+        self._friend_invites = dict(raw.get("friend_invites", {}))
+        self._duel_invites = dict(raw.get("duel_invites", {}))
+        self._chat_messages = [ChatMessageItem.model_validate(m) for m in raw.get("chat_messages", [])]
+        self._notifications = {
+            k: [NotificationItem.model_validate(n) for n in v]
+            for k, v in raw.get("notifications", {}).items()
+        }
 
     def get_avatar(self, user_id: str) -> str:
         return self._avatars.get(user_id, DEFAULT_AVATAR_URL)
@@ -54,6 +105,7 @@ class SocialPlatformService:
     def set_avatar(self, user_id: str, avatar_url: str) -> str:
         cleaned = avatar_url.strip()
         self._avatars[user_id] = cleaned
+        self._save_state()
         return cleaned
 
     def set_explicit_favorite_card(
@@ -66,9 +118,11 @@ class SocialPlatformService:
             is_explicit_favorite=True,
         )
         self._explicit_favorites[user_id] = fav
+        self._save_state()
         return fav
 
     def ensure_starter_collections(self, user_id: str, preferred_tcgs: list[str]) -> None:
+        changed = False
         if user_id not in self._decks:
             tcgs = preferred_tcgs or ["duel_monsters"]
             self._decks[user_id] = [
@@ -81,15 +135,18 @@ class SocialPlatformService:
                 )
                 for idx, tcg in enumerate(tcgs)
             ]
+            changed = True
         if user_id not in self._expansions:
             self._expansions[user_id] = list(_DEFAULT_EXPANSIONS)
+            changed = True
+        if changed:
+            self._save_state()
 
     def resolve_global_favorite_or_most_used(
         self,
         user_id: str,
         store_card_stats: dict[tuple[str, str, str], dict],
     ) -> GlobalFavoriteOrMostUsedCard | None:
-        """Devuelve la carta favorita explícita o la más usada por el jugador sin importar el TCG."""
         user_entries = [
             val for (uid, _tcg, _cid), val in store_card_stats.items() if uid == user_id
         ]
@@ -165,18 +222,46 @@ class SocialPlatformService:
             return not q or q in text.lower()
 
         if scope in ("all", "players"):
-            for uid, u in users_by_id.items():
-                if uid == requester_id:
+            seen_player_ids: set[str] = set()
+            for key, u in users_by_id.items():
+                if isinstance(u, dict):
+                    uid = str(u.get("user_id") or u.get("id") or key)
+                    alias = str(u.get("alias") or u.get("username") or "")
+                    first_name = str(u.get("first_name") or "")
+                    last_name = str(u.get("last_name") or "")
+                    nat = str(u.get("nationality") or "")
+                else:
+                    uid = str(
+                        getattr(u, "user_id", None)
+                        or getattr(u, "id", None)
+                        or key
+                    )
+                    alias = str(
+                        getattr(u, "alias", None)
+                        or getattr(u, "username", None)
+                        or ""
+                    )
+                    first_name = str(getattr(u, "first_name", None) or "")
+                    last_name = str(getattr(u, "last_name", None) or "")
+                    nat = str(getattr(u, "nationality", None) or "")
+
+                if uid == str(requester_id) or uid in seen_player_ids:
                     continue
-                alias = str(u.get("alias", ""))
-                full_name = f"{u.get('first_name', '')} {u.get('last_name', '')}".strip()
-                nat = str(u.get("nationality", ""))
-                if _matches(alias) or _matches(full_name) or _matches(nat):
+                seen_player_ids.add(uid)
+
+                full_name = f"{first_name} {last_name}".strip()
+                display_title = alias or full_name or uid
+                if (
+                    _matches(uid)
+                    or _matches(alias)
+                    or _matches(full_name)
+                    or _matches(nat)
+                ):
                     items.append(
                         UniversalSearchResultItem(
                             category="player",
                             item_id=uid,
-                            title=alias or full_name,
+                            title=display_title,
                             subtitle=f"{full_name} · {nat}".strip(" ·"),
                             is_friend=uid in friend_ids,
                         )
@@ -209,7 +294,18 @@ class SocialPlatformService:
                     )
 
         if scope in ("all", "decks"):
-            for d in self._decks.get(requester_id, []):
+            user_decks = self._decks.get(requester_id)
+            if user_decks is None:
+                user_decks = [
+                    DeckOverviewItem(
+                        deck_id="deck-1",
+                        name="Mazo Inicial Duel Monsters",
+                        tcg_id="duel_monsters",
+                        card_count=40,
+                        expansion_codes=["LOB"],
+                    )
+                ]
+            for d in user_decks:
                 if _matches(d.name) or _matches(d.tcg_id):
                     items.append(
                         UniversalSearchResultItem(
@@ -243,6 +339,7 @@ class SocialPlatformService:
             reference_id=reference_id,
         )
         self._notifications.setdefault(recipient_user_id, []).insert(0, notif)
+        self._save_state()
         return notif
 
     def list_notifications(self, user_id: str) -> tuple[int, list[NotificationItem]]:
@@ -254,6 +351,7 @@ class SocialPlatformService:
         for n in self._notifications.get(user_id, []):
             if n.notification_id == notification_id:
                 n.read = True
+                self._save_state()
                 return True
         return False
 
@@ -263,9 +361,29 @@ class SocialPlatformService:
             if not n.read:
                 n.read = True
                 updated += 1
+        if updated:
+            self._save_state()
         return updated
 
-    def send_friend_request(self, sender_id: str, target_user_id: str, sender_alias: str) -> dict:
+    def send_friend_request(
+        self,
+        sender_id: str,
+        target_user_id: str,
+        sender_alias: str,
+        users_by_id: dict[str, dict] | None = None,
+    ) -> dict:
+        if sender_id == target_user_id:
+            raise ValueError("No puedes enviarte una solicitud de amistad a ti mismo.")
+        if self.are_friends(sender_id, target_user_id):
+            raise ValueError("Ya son amigos.")
+        for existing in self._friend_invites.values():
+            if (
+                existing["from_user_id"] == sender_id
+                and existing["to_user_id"] == target_user_id
+                and existing["status"] == "pending"
+            ):
+                return existing
+
         invite_id = str(uuid4())
         inv = {
             "invite_id": invite_id,
@@ -281,6 +399,7 @@ class SocialPlatformService:
             message=f"{sender_alias} quiere agregarte como amigo.",
             reference_id=invite_id,
         )
+        self._save_state()
         return inv
 
     def respond_friend_invite(self, invite_id: str, actor_user_id: str, accept: bool, actor_alias: str) -> dict:
@@ -300,9 +419,20 @@ class SocialPlatformService:
                 message=f"{actor_alias} rechazó tu solicitud de amistad.",
                 reference_id=invite_id,
             )
+        self._save_state()
         return inv
 
-    def send_duel_invite(self, sender_id: str, target_user_id: str, tcg_id: str, sender_alias: str) -> dict:
+    def send_duel_invite(
+        self,
+        sender_id: str,
+        target_user_id: str,
+        tcg_id: str,
+        sender_alias: str,
+        users_by_id: dict[str, dict] | None = None,
+    ) -> dict:
+        if sender_id == target_user_id:
+            raise ValueError("No puedes enviarte una invitación a duelo a ti mismo.")
+
         invite_id = str(uuid4())
         inv = {
             "invite_id": invite_id,
@@ -319,6 +449,7 @@ class SocialPlatformService:
             message=f"{sender_alias} te invitó a un duelo de {tcg_id}.",
             reference_id=invite_id,
         )
+        self._save_state()
         return inv
 
     def respond_duel_invite(self, invite_id: str, actor_user_id: str, accept: bool, actor_alias: str) -> dict:
@@ -335,6 +466,7 @@ class SocialPlatformService:
                 message=f"{actor_alias} rechazó tu invitación a duelo.",
                 reference_id=invite_id,
             )
+        self._save_state()
         return inv
 
     def are_friends(self, user_a: str, user_b: str) -> bool:
@@ -360,6 +492,7 @@ class SocialPlatformService:
             message=msg.content[:120],
             reference_id=msg.message_id,
         )
+        self._save_state()
         return msg
 
     def list_chat_with_friend(self, user_a: str, user_b: str) -> list[ChatMessageItem]:

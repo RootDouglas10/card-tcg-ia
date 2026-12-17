@@ -12,7 +12,6 @@ from card_tcg_ia.social.models import (
     ExtendedDashboardMetrics,
     FavoriteCardRequest,
     GlobalFavoriteOrMostUsedCard,
-    NotificationItem,
     SearchScope,
     UniversalSearchResponse,
 )
@@ -89,11 +88,21 @@ def universal_search_endpoint(
     store: UserAccountStore = Depends(get_account_store),
     social: SocialPlatformService = Depends(get_social_service),
 ) -> UniversalSearchResponse:
+    users_map: dict = {}
+    if isinstance(getattr(store, "_users", None), dict):
+        users_map.update(store._users)
+    if hasattr(store, "list_users") and callable(store.list_users):
+        for item in store.list_users():
+            uid = getattr(item, "user_id", None) or (
+                item.get("user_id") if isinstance(item, dict) else None
+            )
+            if uid:
+                users_map.setdefault(str(uid), item)
     return social.universal_search(
         requester_id=current_user.user_id,
         query=q,
         scope=scope,
-        users_by_id=store._users,
+        users_by_id=users_map,
     )
 
 
@@ -101,9 +110,20 @@ def universal_search_endpoint(
 def create_friend_request(
     payload: InviteTargetRequest,
     current_user: UserPublicProfile = Depends(get_current_user),
+    store: UserAccountStore = Depends(get_account_store),
     social: SocialPlatformService = Depends(get_social_service),
 ) -> dict:
-    return social.send_friend_request(current_user.user_id, payload.target_user_id, current_user.alias)
+    try:
+        return social.send_friend_request(
+            current_user.user_id,
+            payload.target_user_id,
+            current_user.alias,
+            users_by_id=store._users,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
 @router.post("/social/friends/requests/{invite_id}/respond")
@@ -114,7 +134,9 @@ def respond_friend_request(
     social: SocialPlatformService = Depends(get_social_service),
 ) -> dict:
     try:
-        return social.respond_friend_invite(invite_id, current_user.user_id, payload.accept, current_user.alias)
+        return social.respond_friend_invite(
+            invite_id, current_user.user_id, payload.accept, current_user.alias
+        )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
@@ -123,11 +145,21 @@ def respond_friend_request(
 def create_duel_invite(
     payload: InviteTargetRequest,
     current_user: UserPublicProfile = Depends(get_current_user),
+    store: UserAccountStore = Depends(get_account_store),
     social: SocialPlatformService = Depends(get_social_service),
 ) -> dict:
-    return social.send_duel_invite(
-        current_user.user_id, payload.target_user_id, payload.tcg_id, current_user.alias
-    )
+    try:
+        return social.send_duel_invite(
+            current_user.user_id,
+            payload.target_user_id,
+            payload.tcg_id,
+            current_user.alias,
+            users_by_id=store._users,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
 @router.post("/social/duels/invites/{invite_id}/respond")
@@ -138,7 +170,9 @@ def respond_duel_invite(
     social: SocialPlatformService = Depends(get_social_service),
 ) -> dict:
     try:
-        return social.respond_duel_invite(invite_id, current_user.user_id, payload.accept, current_user.alias)
+        return social.respond_duel_invite(
+            invite_id, current_user.user_id, payload.accept, current_user.alias
+        )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 

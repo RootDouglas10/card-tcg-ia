@@ -1,1 +1,8 @@
-__version__ = "0.1.0-alpha.1"
+from __future__ import annotations
+
+from importlib.metadata import PackageNotFoundError, version
+
+try:
+    __version__ = version("card-tcg-ia")
+except PackageNotFoundError:  # pragma: no cover
+    __version__ = "0.2.0a1"

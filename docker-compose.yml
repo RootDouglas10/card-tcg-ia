@@ -42,6 +42,7 @@ services:
       retries: 5
 
   api:
+    image: card-tcg-ia/api:0.2.0a1
     build:
       context: .
       dockerfile: Dockerfile
@@ -71,6 +72,7 @@ services:
 
   # Servicio bajo demanda para jugar en consola interactiva o correr pytest
   cli:
+    image: card-tcg-ia/cli:0.2.0a1
     build:
       context: .
       dockerfile: Dockerfile
@@ -95,8 +97,9 @@ services:
       - tcg_network
     command: ["python", "src/card_tcg_ia/main.py"]
 
-  # Reservado bajo perfil 'frontend' hasta que iniciemos el desarrollo web
+  # Reservado bajo perfil 'frontend' para la interfaz web en el puerto 3000
   frontend:
+    image: card-tcg-ia/frontend:0.2.0a1
     build:
       context: ./frontend
       dockerfile: Dockerfile.dev

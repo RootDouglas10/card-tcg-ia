@@ -8,6 +8,22 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 SupportedTCG = Literal["duel_monsters", "pokemon", "magic"]
 
+_TCG_ALIAS_MAP: dict[str, SupportedTCG] = {
+    "duel_monsters": "duel_monsters",
+    "duel monsters": "duel_monsters",
+    "yugioh": "duel_monsters",
+    "yu-gi-oh": "duel_monsters",
+    "yu gi oh": "duel_monsters",
+    "pokemon": "pokemon",
+    "pokémon": "pokemon",
+    "pokemon tcg": "pokemon",
+    "pokémon tcg": "pokemon",
+    "magic": "magic",
+    "mtg": "magic",
+    "magic: the gathering": "magic",
+    "magic the gathering": "magic",
+}
+
 _ALIAS_RE = re.compile(r"^[A-Za-z0-9_-]{3,24}$")
 _COUNTRY_RE = re.compile(r"^[A-Z]{2}$")
 _EMAIL_RE = re.compile(r"^[^@\s\r\n]+@[^@\s\r\n]+\.[^@\s\r\n]+$")
@@ -36,7 +52,10 @@ class UserRegisterRequest(BaseModel):
     email: str = Field(max_length=254)
     password: str = Field(min_length=10, max_length=128)
     confirm_password: str = Field(min_length=10, max_length=128)
-    preferred_tcgs: list[SupportedTCG] = Field(min_length=1)
+    preferred_tcgs: list[str] = Field(
+        min_length=1,
+        description="Selección múltiple sobre el catálogo actual: duel_monsters, pokemon, magic",
+    )
     terms_accepted: bool = Field(default=True)
     preferred_language: str = Field(default="es", max_length=8)
     timezone: str = Field(default="UTC", max_length=64)
@@ -82,14 +101,21 @@ class UserRegisterRequest(BaseModel):
 
     @field_validator("preferred_tcgs")
     @classmethod
-    def _deduplicate_tcgs(cls, v: list[SupportedTCG]) -> list[SupportedTCG]:
-        unique: list[SupportedTCG] = []
-        for item in v:
-            if item not in unique:
-                unique.append(item)
-        if not unique:
+    def _normalize_and_deduplicate_tcgs(cls, v: list[str]) -> list[SupportedTCG]:
+        normalized: list[SupportedTCG] = []
+        for raw in v:
+            raw_lower = str(raw).strip().lower()
+            spaced_lower = " ".join(raw_lower.replace("_", " ").split())
+            canonical = _TCG_ALIAS_MAP.get(raw_lower) or _TCG_ALIAS_MAP.get(spaced_lower)
+            if canonical is None:
+                raise ValueError(
+                    f"TCG no soportado '{raw}'. Catálogo válido: duel_monsters, pokemon, magic."
+                )
+            if canonical not in normalized:
+                normalized.append(canonical)
+        if not normalized:
             raise ValueError("Debes seleccionar al menos un Tipo de TCG.")
-        return unique
+        return normalized
 
     @model_validator(mode="after")
     def _check_confirm_and_age_and_terms(self) -> UserRegisterRequest:

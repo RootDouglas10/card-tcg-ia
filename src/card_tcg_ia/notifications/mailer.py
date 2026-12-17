@@ -29,7 +29,6 @@ class SMTPProviderPreset(StrEnum):
     CUSTOM = "custom"
 
 
-# Configuraciones base por proveedor de correo
 PROVIDER_DEFAULTS: dict[SMTPProviderPreset, tuple[str, int, SMTPProtocol]] = {
     SMTPProviderPreset.GMAIL: ("smtp.gmail.com", 587, SMTPProtocol.STARTTLS),
     SMTPProviderPreset.OUTLOOK: ("smtp-mail.outlook.com", 587, SMTPProtocol.STARTTLS),
@@ -83,7 +82,10 @@ class SMTPConfig(BaseModel):
     ) -> SMTPConfig:
         preset = SMTPProviderPreset(provider)
         default_host, default_port, default_proto = PROVIDER_DEFAULTS[preset]
-        resolved_from = from_email or (username if username and "@" in username else "noreply@cardtcgia.local")
+        resolved_from = (
+            from_email
+            or (username if username and "@" in username else "noreply@cardtcgia.local")
+        )
         return cls(
             enabled=enabled,
             provider=preset,
@@ -211,6 +213,40 @@ class NotificationMailer:
         self.config = config or SMTPConfig.from_env()
         self._transport = transport or _default_smtp_transport
 
+    def configure(self, config: SMTPConfig) -> None:
+        """Reemplaza en caliente la configuración SMTP activa de esta instancia."""
+        self.config = config
+
+    def with_account_config(
+        self,
+        *,
+        provider: SMTPProviderPreset | str,
+        username: str,
+        password: str,
+        from_email: str | None = None,
+        from_name: str | None = None,
+        host: str | None = None,
+        port: int | None = None,
+        protocol: SMTPProtocol | str | None = None,
+        enabled: bool = True,
+        use_auth: bool = True,
+    ) -> NotificationMailer:
+        """Devuelve una copia del mailer configurada para una cuenta/cliente SMTP específico."""
+        scoped_cfg = SMTPConfig.from_provider(
+            provider,
+            username=username,
+            password=password,
+            from_email=from_email,
+            from_name=from_name or self.config.from_name,
+            host=host,
+            port=port,
+            protocol=protocol,
+            enabled=enabled,
+            timeout_seconds=self.config.timeout_seconds,
+            use_auth=use_auth,
+        )
+        return NotificationMailer(config=scoped_cfg, transport=self._transport)
+
     def build_mime_message(self, payload: EmailMessagePayload) -> EmailMessage:
         msg = EmailMessage()
         msg["Subject"] = payload.subject
@@ -310,7 +346,11 @@ class NotificationMailer:
         verification_code: str | None = None,
     ) -> EmailDeliveryResult:
         if is_new_address:
-            code_txt = f"\nCódigo para confirmar tu nuevo correo: {verification_code}\n" if verification_code else ""
+            code_txt = (
+                f"\nCódigo para confirmar tu nuevo correo: {verification_code}\n"
+                if verification_code
+                else ""
+            )
             subject = "Card TCG IA — Confirma tu nuevo correo electrónico"
             body = (
                 f"Hola {alias},\n\n"

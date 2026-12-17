@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, Field
 
 from card_tcg_ia.auth.models import (
     AICredentialSummary,
     AuthTokenResponse,
     PlayerDashboardResponse,
     RefreshTokenRequest,
+    TCGRankingSummary,
     UpdateEmailRequest,
     UpdatePasswordRequest,
     UpsertAICredentialRequest,
@@ -17,18 +19,51 @@ from card_tcg_ia.auth.models import (
 )
 from card_tcg_ia.auth.security import decode_jwt_access_token
 from card_tcg_ia.auth.store import AuthError, UserAccountStore
-from card_tcg_ia.config import get_settings
-
-from pydantic import BaseModel, Field
-from card_tcg_ia.auth.models import TCGRankingSummary
+from card_tcg_ia.notifications.mailer import (
+    EmailDeliveryResult,
+    NotificationMailer,
+    SMTPConfig,
+    SMTPProtocol,
+    SMTPProviderPreset,
+)
 
 router = APIRouter(prefix="/api/v1/auth", tags=["Authentication, Profile & Player Dashboard"])
 _bearer = HTTPBearer(auto_error=False)
 ACCOUNT_STORE = UserAccountStore()
 
 
+class DeckCardEntry(BaseModel):
+    card_id: str
+    card_name: str
+
+
+class RecordMatchResultRequest(BaseModel):
+    tcg_id: str
+    outcome: str = Field(description="win | loss | draw")
+    opponent_elo: int = 1200
+    deck_cards: list[DeckCardEntry] = Field(default_factory=list)
+    played_card_ids: list[str] = Field(default_factory=list)
+
+
+class CustomSMTPTestRequest(BaseModel):
+    provider: SMTPProviderPreset = SMTPProviderPreset.CUSTOM
+    host: str | None = None
+    port: int | None = None
+    protocol: SMTPProtocol | None = None
+    username: str = ""
+    password: str = ""
+    from_email: str | None = None
+    from_name: str | None = None
+    to_email: str
+    subject: str = "Card TCG IA — Prueba de notificación SMTP"
+    text_body: str = "Configuración SMTP verificada correctamente."
+    enabled: bool = True
+    use_auth: bool = True
+
+
 def get_account_store() -> UserAccountStore:
     return ACCOUNT_STORE
+
 
 def get_current_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
@@ -115,13 +150,31 @@ def get_my_profile(current_user: UserPublicProfile = Depends(get_current_user)) 
     return current_user
 
 
+@router.patch("/me")
+def reject_identity_patch(
+    _current_user: UserPublicProfile = Depends(get_current_user),
+) -> None:
+    """
+    Bloquea modificaciones directas de identidad (alias, first_name, last_name, nationality,
+    birth_date, preferred_tcgs). Solo se permiten PATCH /api/v1/auth/me/email y /me/password.
+    """
+    raise HTTPException(
+        status_code=status.HTTP_405_METHOD_NOT_ALLOWED,
+        detail=(
+            "Los campos de identidad (alias, nombre, apellido, nacionalidad, fecha de nacimiento y "
+            "tipo de TCG) son inmutables desde el perfil. Solo puedes actualizar correo "
+            "(PATCH /api/v1/auth/me/email) o contraseña (PATCH /api/v1/auth/me/password)."
+        ),
+    )
+
+
 @router.patch("/me/email", response_model=UserPublicProfile)
 def update_my_email(
     payload: UpdateEmailRequest,
     current_user: UserPublicProfile = Depends(get_current_user),
     store: UserAccountStore = Depends(get_account_store),
 ) -> UserPublicProfile:
-    """Único endpoint para actualizar el Correo del perfil (exige contraseña actual y envía alertas SMTP)."""
+    """Actualiza el correo del perfil exigiendo contraseña actual y enviando alertas SMTP."""
     try:
         return store.update_email(current_user.user_id, payload)
     except AuthError as exc:
@@ -134,7 +187,7 @@ def update_my_password(
     current_user: UserPublicProfile = Depends(get_current_user),
     store: UserAccountStore = Depends(get_account_store),
 ) -> dict[str, str]:
-    """Actualiza la Contraseña del perfil, revoca sesiones previas y dispara alerta de seguridad por correo."""
+    """Actualiza la contraseña del perfil, revoca sesiones anteriores y notifica por correo."""
     try:
         store.update_password(current_user.user_id, payload)
         return {"status": "password_updated_sessions_revoked"}
@@ -148,7 +201,7 @@ def save_my_ai_api_key(
     current_user: UserPublicProfile = Depends(get_current_user),
     store: UserAccountStore = Depends(get_account_store),
 ) -> AICredentialSummary:
-    """Guarda cifrada en bóveda la API Key personal del jugador (BYOK) sin exponerla jamás en texto plano."""
+    """Guarda cifrada en bóveda la API Key personal del jugador (BYOK) sin exponerla en claro."""
     return store.upsert_ai_credential(current_user.user_id, payload)
 
 
@@ -157,20 +210,8 @@ def get_my_dashboard(
     current_user: UserPublicProfile = Depends(get_current_user),
     store: UserAccountStore = Depends(get_account_store),
 ) -> PlayerDashboardResponse:
-    """Devuelve estadísticas globales, carta más/menos usada y Ranking Nacional y Mundial por TCG."""
+    """Devuelve estadísticas, carta más/menos usada y Ranking Nacional y Mundial por TCG."""
     return store.get_dashboard(current_user.user_id)
-
-class DeckCardEntry(BaseModel):
-    card_id: str
-    card_name: str
-
-
-class RecordMatchResultRequest(BaseModel):
-    tcg_id: str
-    outcome: str = Field(description="win | loss | draw")
-    opponent_elo: int = 1200
-    deck_cards: list[DeckCardEntry] = Field(default_factory=list)
-    played_card_ids: list[str] = Field(default_factory=list)
 
 
 @router.post("/me/matches", response_model=TCGRankingSummary)
@@ -191,3 +232,33 @@ def record_my_competitive_match(
         )
     except AuthError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+
+@router.post("/notifications/smtp-test", response_model=EmailDeliveryResult)
+def test_smtp_account_configuration(
+    payload: CustomSMTPTestRequest,
+    _current_user: UserPublicProfile = Depends(get_current_user),
+    store: UserAccountStore = Depends(get_account_store),
+) -> EmailDeliveryResult:
+    """Permite probar en caliente una configuración SMTP por cliente/cuenta sin mutar la global."""
+    from card_tcg_ia.notifications.mailer import EmailMessagePayload
+
+    scoped_mailer: NotificationMailer = store.mailer.with_account_config(
+        provider=payload.provider,
+        username=payload.username,
+        password=payload.password,
+        from_email=payload.from_email,
+        from_name=payload.from_name,
+        host=payload.host,
+        port=payload.port,
+        protocol=payload.protocol,
+        enabled=payload.enabled,
+        use_auth=payload.use_auth,
+    )
+    return scoped_mailer.send(
+        EmailMessagePayload(
+            to_email=payload.to_email,
+            subject=payload.subject,
+            text_body=payload.text_body,
+        )
+    )

@@ -85,6 +85,22 @@ def _extract_zone_cards(zone_obj: Any) -> list[Any]:
     return []
 
 
+def _resolve_turn_number(state: Any) -> int:
+    for attr in ("turn_number", "turn", "current_turn"):
+        val = getattr(state, attr, None)
+        if isinstance(val, int):
+            return val
+    return 1
+
+
+def _resolve_phase_name(state: Any) -> str:
+    for attr in ("current_phase", "phase"):
+        val = getattr(state, attr, None)
+        if val is not None:
+            return str(getattr(val, "value", val))
+    return "main"
+
+
 def build_compact_board_digest(
     state: Any,
     perspective_player_id: str | None = None,
@@ -127,8 +143,8 @@ def build_compact_board_digest(
     return {
         "game_id": str(getattr(state, "game_id", "local-duel")),
         "tcg_id": tcg_id,
-        "turn": int(getattr(state, "turn_number", 1)),
-        "phase": str(getattr(state, "current_phase", "main")),
+        "turn": _resolve_turn_number(state),
+        "phase": _resolve_phase_name(state),
         "active_player_id": active_pid,
         "players": players_summary,
     }

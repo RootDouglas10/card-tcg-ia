@@ -30,7 +30,8 @@ class MatchLearningRequest(BaseModel):
     player_key: str
     opponent_key: str
     tcg_id: str = "duel_monsters"
-    won: bool
+    won: bool = False
+    is_draw: bool = False
     detected_playstyle: str | None = None
     player_archetype: str | None = None
     opponent_archetype: str | None = None
@@ -88,6 +89,11 @@ def build_ai_router(
             "active_model": engine.settings.ai_model,
             "active_agent_connector": engine.settings.ai_agent_connector,
             "fallback_to_heuristic": engine.settings.ai_fallback_to_heuristic,
+            "guardrails": {
+                "cooldown_seconds": engine.settings.ai_cooldown_seconds,
+                "max_calls_per_duel": engine.settings.ai_max_calls_per_duel,
+                "max_output_tokens": engine.settings.ai_max_output_tokens,
+            },
             "llm_providers": engine.gateway.list_available_providers(),
             "external_agents": engine.agent_hub.list_available_agents(),
         }
@@ -109,6 +115,19 @@ def build_ai_router(
     def get_ai_telemetry_metrics() -> dict[str, Any]:
         """Devuelve el consumo acumulado de tokens, costos estimados, latencia y fallbacks."""
         return engine.memory.get_telemetry_summary()
+
+    @router.get("/api/v1/duels/{game_id}/ai/quota")
+    def get_duel_ai_quota_status(game_id: str) -> dict[str, Any]:
+        """Consulta cuántas llamadas externas al LLM se han usado en un duelo frente al límite."""
+        used = engine.memory.get_duel_llm_call_count(game_id)
+        limit = max(1, int(engine.settings.ai_max_calls_per_duel))
+        return {
+            "game_id": game_id,
+            "llm_calls_used": used,
+            "max_calls_per_duel": limit,
+            "remaining_llm_calls": max(0, limit - used),
+            "cooldown_seconds": engine.settings.ai_cooldown_seconds,
+        }
 
     @router.post(
         "/api/v1/duels/{game_id}/ai/assist",
@@ -148,6 +167,7 @@ def build_ai_router(
         profile = engine.memory.get_player_profile(player_key, tcg_id.lower())
         payload: dict[str, Any] = {
             "player_profile": profile.model_dump(),
+            "losses_count": profile.losses_count,
             "alignment_rate_pct": profile.alignment_rate,
         }
         if opponent_key:
@@ -165,6 +185,7 @@ def build_ai_router(
             opponent_key=req.opponent_key,
             tcg_id=req.tcg_id,
             won=req.won,
+            is_draw=req.is_draw,
             detected_playstyle=req.detected_playstyle,
             player_archetype=req.player_archetype,
             opponent_archetype=req.opponent_archetype,

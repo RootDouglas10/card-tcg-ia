@@ -10,36 +10,36 @@ from pydantic import BaseModel, Field
 class AIProviderKind(str, Enum):
     """Proveedores de modelos LLM soportados por API REST."""
 
-    HEURISTIC_LOCAL = "heuristic_local"  # Fallback determinista offline ($0, 0 tokens)
-    GEMINI = "gemini"                    # Google Gemini API (Free tier disponible)
-    GROQ = "groq"                        # Groq Cloud API (Free tier baja latencia)
-    OPENAI = "openai"                    # OpenAI / ChatGPT API
-    ANTHROPIC = "anthropic"              # Anthropic / Claude API
-    DEEPSEEK = "deepseek"                # DeepSeek API (OpenAI-compatible)
-    XAI = "xai"                          # xAI / Grok API (OpenAI-compatible)
-    MISTRAL = "mistral"                  # Mistral AI API (OpenAI-compatible)
-    OLLAMA = "ollama"                    # Modelos locales auto-hospedados (Llama, Qwen, etc.)
+    HEURISTIC_LOCAL = "heuristic_local"
+    GEMINI = "gemini"
+    GROQ = "groq"
+    OPENAI = "openai"
+    ANTHROPIC = "anthropic"
+    DEEPSEEK = "deepseek"
+    XAI = "xai"
+    MISTRAL = "mistral"
+    OLLAMA = "ollama"
 
 
 class AgentConnectorKind(str, Enum):
     """Conectores hacia Agentes externos por API REST o protocolo MCP."""
 
-    NONE = "none"                        # Sin agente externo adicional
-    PERPLEXITY = "perplexity"            # Investigación de metajuego, banlists y torneos en vivo
-    DEVIN = "devin"                      # Devin AI Sessions API (auditoría asíncrona / simulaciones)
-    CLAUDE_CODE_MCP = "claude_code_mcp"  # Puente Model Context Protocol para Claude Code CLI
-    CLAUDE_COWORK_MCP = "claude_cowork"  # Puente Model Context Protocol para Claude Cowork Desktop
-    OPENAI_RESPONSES = "openai_agent"    # OpenAI Responses / Agents con herramientas
+    NONE = "none"
+    PERPLEXITY = "perplexity"
+    DEVIN = "devin"
+    CLAUDE_CODE_MCP = "claude_code_mcp"
+    CLAUDE_COWORK_MCP = "claude_cowork"
+    OPENAI_RESPONSES = "openai_agent"
 
 
 class AssistantMode(str, Enum):
     """Modos de operación del copiloto durante el duelo o torneo."""
 
-    TACTICAL_HINT = "tactical_hint"          # Recomendación de jugada en el turno actual
-    OPPONENT_READ = "opponent_read"          # Lectura de patrones, amenazas y posibles trampas del rival
-    POST_MATCH_COACH = "post_match_coach"    # Resumen de aprendizaje al terminar una partida
-    TOURNAMENT_PREP = "tournament_prep"      # Estrategia entre rondas, matchups y ajustes de mazo
-    META_RESEARCH = "meta_research"          # Consulta externa de metajuego / sinergias
+    TACTICAL_HINT = "tactical_hint"
+    OPPONENT_READ = "opponent_read"
+    POST_MATCH_COACH = "post_match_coach"
+    TOURNAMENT_PREP = "tournament_prep"
+    META_RESEARCH = "meta_research"
 
 
 class OrbVisualState(str, Enum):
@@ -48,12 +48,12 @@ class OrbVisualState(str, Enum):
     Permite sincronizar rotación, color, partículas y pulso con el cerebro del asistente.
     """
 
-    IDLE = "idle"                                          # Rotación suave en reposo
-    THINKING = "thinking"                                  # Giro acelerado mientras procesa el estado
-    TACTICAL_SUGGESTION = "tactical_suggestion"            # Pulso cian/azul con jugada recomendada lista
-    DANGER_ALERT = "danger_alert"                          # Pulso ámbar/rojo ante riesgo de letal o trampa rival
-    OPPONENT_PATTERN_DETECTED = "opponent_pattern_detected"# Destello violeta al detectar hábito del rival
-    VICTORY_ANALYSIS = "victory_analysis"                  # Expansión dorada al cerrar análisis de duelo/torneo
+    IDLE = "idle"
+    THINKING = "thinking"
+    TACTICAL_SUGGESTION = "tactical_suggestion"
+    DANGER_ALERT = "danger_alert"
+    OPPONENT_PATTERN_DETECTED = "opponent_pattern_detected"
+    VICTORY_ANALYSIS = "victory_analysis"
 
 
 class RiskLevel(str, Enum):
@@ -76,7 +76,7 @@ class TokenBudgetProfile(BaseModel):
     recommended_output_tokens: int = Field(ge=128, description="Salida óptima con explicación táctica")
     hard_max_output_tokens: int = Field(ge=128, description="Tope estricto enviado al parámetro max_tokens")
     recommended_temperature: float = Field(ge=0.0, le=1.5, default=0.25)
-    cooldown_seconds: int = Field(ge=0, default=3, description="Segundos mínimos entre llamadas idénticas")
+    cooldown_seconds: int = Field(ge=0, default=3, description="Segundos mínimos entre llamadas")
     max_recent_events: int = Field(ge=3, default=12, description="Eventos recientes del duelo incluidos")
 
 
@@ -162,7 +162,6 @@ def calculate_token_budget(
     prep_profile = DEFAULT_TOKEN_BUDGETS[AssistantMode.TOURNAMENT_PREP]
     prep_rec = prep_profile.recommended_input_tokens + prep_profile.recommended_output_tokens
 
-    # Torneo típico al mejor de 3 (promedio 2.3 duelos por ronda)
     matches_per_round = 2.3
     tournament_min_tokens = int(rounds_in_tournament * matches_per_round * duel_min_tokens)
     tournament_rec_tokens = int(
@@ -197,6 +196,8 @@ class PlayerLearningProfile(BaseModel):
     tcg_id: str
     playstyle: str = "balanced"
     matches_analyzed: int = 0
+    wins_count: int = 0
+    draws_count: int = 0
     suggestions_offered: int = 0
     suggestions_followed: int = 0
     preferred_archetypes: list[str] = Field(default_factory=list)
@@ -204,6 +205,10 @@ class PlayerLearningProfile(BaseModel):
     tactical_strengths: list[str] = Field(default_factory=list)
     win_rate: float = 0.0
     summary_memo: str = ""
+
+    @property
+    def losses_count(self) -> int:
+        return max(0, self.matches_analyzed - self.wins_count - self.draws_count)
 
     @property
     def alignment_rate(self) -> float:
@@ -217,6 +222,7 @@ class PlayerLearningProfile(BaseModel):
         strengths = ", ".join(self.tactical_strengths[:3]) or "en calibración"
         return (
             f"[Jugador={self.player_key} | Estilo={self.playstyle} | Partidas={self.matches_analyzed} "
+            f"| Record={self.wins_count}W-{self.losses_count}L-{self.draws_count}D "
             f"| WinRate={self.win_rate:.1f}% | AfinidadIA={self.alignment_rate:.1f}% "
             f"| Fortalezas={strengths} | Cuidar={mistakes}]"
         )
@@ -228,9 +234,10 @@ class OpponentScoutingReport(BaseModel):
     player_key: str
     opponent_key: str
     tcg_id: str
-    encounters: int = 1
+    encounters: int = 0
     wins_against: int = 0
     losses_against: int = 0
+    draws_against: int = 0
     detected_archetype: str = "unknown"
     aggression_score: float = Field(default=0.5, ge=0.0, le=1.0)
     observed_patterns: list[str] = Field(default_factory=list)
@@ -243,7 +250,8 @@ class OpponentScoutingReport(BaseModel):
         threats = ", ".join(self.key_threat_cards[:3]) or "desconocidas"
         return (
             f"[Rival={self.opponent_key} | Arquetipo={self.detected_archetype} "
-            f"| Historial={self.wins_against}W-{self.losses_against}L | Agresión={self.aggression_score:.2f} "
+            f"| Historial={self.wins_against}W-{self.losses_against}L-{self.draws_against}D "
+            f"| Agresión={self.aggression_score:.2f} "
             f"| Patrones={patterns} | Amenazas={threats}]"
         )
 
@@ -294,9 +302,7 @@ class TacticalMoveOption(BaseModel):
 
 
 class AssistantAdviceResponse(BaseModel):
-    """
-    Contrato unificado de respuesta del Asistente IA hacia la CLI y el futuro Frontend Web.
-    """
+    """Contrato unificado de respuesta del Asistente IA hacia la CLI y el Frontend Web."""
 
     game_id: str
     tcg_id: str

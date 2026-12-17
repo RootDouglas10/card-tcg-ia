@@ -59,13 +59,14 @@ CREATE TABLE IF NOT EXISTS tournaments (
 -- 2. TABLAS DE MEMORIA ADAPTATIVA Y APRENDIZAJE DEL ASISTENTE IA
 -- ----------------------------------------------------------------------------
 
--- Perfil evolutivo del jugador por TCG (aprende estilo, aciertos y errores recurrentes)
 CREATE TABLE IF NOT EXISTS ai_player_profiles (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     player_key VARCHAR(80) NOT NULL,
     tcg_id VARCHAR(32) NOT NULL,
     playstyle VARCHAR(48) NOT NULL DEFAULT 'balanced',
     matches_analyzed INTEGER NOT NULL DEFAULT 0,
+    wins_count INTEGER NOT NULL DEFAULT 0,
+    draws_count INTEGER NOT NULL DEFAULT 0,
     suggestions_offered INTEGER NOT NULL DEFAULT 0,
     suggestions_followed INTEGER NOT NULL DEFAULT 0,
     preferred_archetypes JSONB NOT NULL DEFAULT '[]'::jsonb,
@@ -77,15 +78,15 @@ CREATE TABLE IF NOT EXISTS ai_player_profiles (
     CONSTRAINT uq_ai_player_tcg UNIQUE (player_key, tcg_id)
 );
 
--- Scouting y lectura acumulada de rivales / arquetipos enfrentados
 CREATE TABLE IF NOT EXISTS ai_opponent_scouting (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     player_key VARCHAR(80) NOT NULL,
     opponent_key VARCHAR(80) NOT NULL,
     tcg_id VARCHAR(32) NOT NULL,
-    encounters INTEGER NOT NULL DEFAULT 1,
+    encounters INTEGER NOT NULL DEFAULT 0,
     wins_against INTEGER NOT NULL DEFAULT 0,
     losses_against INTEGER NOT NULL DEFAULT 0,
+    draws_against INTEGER NOT NULL DEFAULT 0,
     detected_archetype VARCHAR(80) NOT NULL DEFAULT 'unknown',
     aggression_score NUMERIC(4, 2) NOT NULL DEFAULT 0.50,
     observed_patterns JSONB NOT NULL DEFAULT '[]'::jsonb,
@@ -95,7 +96,6 @@ CREATE TABLE IF NOT EXISTS ai_opponent_scouting (
     CONSTRAINT uq_ai_scouting_pair UNIQUE (player_key, opponent_key, tcg_id)
 );
 
--- Aprendizaje de torneos, rondas, matchups y recomendaciones de ajuste de mazo
 CREATE TABLE IF NOT EXISTS ai_tournament_insights (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     tournament_key VARCHAR(80) NOT NULL,
@@ -136,6 +136,11 @@ CREATE TABLE IF NOT EXISTS ai_telemetry (
     orb_state VARCHAR(40) NOT NULL DEFAULT 'idle',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Migraciones idempotentes para contenedores existentes con volúmenes previos
+ALTER TABLE ai_player_profiles ADD COLUMN IF NOT EXISTS wins_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE ai_player_profiles ADD COLUMN IF NOT EXISTS draws_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE ai_opponent_scouting ADD COLUMN IF NOT EXISTS draws_against INTEGER NOT NULL DEFAULT 0;
 
 -- Índices para consultas rápidas desde la API y paneles de estadísticas
 CREATE INDEX IF NOT EXISTS idx_decks_tcg_id ON decks(tcg_id);

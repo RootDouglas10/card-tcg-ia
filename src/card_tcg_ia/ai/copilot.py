@@ -5,6 +5,7 @@ from typing import Any
 from card_tcg_ia.ai.agents import AgentExecutionResponse, ExternalAgentHub, MCPAgentBridge
 from card_tcg_ia.ai.memory import CoachMemoryStore
 from card_tcg_ia.ai.models import (
+    AIProviderKind,
     AssistantAdviceResponse,
     AssistantMode,
     DEFAULT_TOKEN_BUDGETS,
@@ -13,10 +14,11 @@ from card_tcg_ia.ai.models import (
     PlayerLearningProfile,
     RiskLevel,
     TacticalMoveOption,
+    TokenUsageMetrics,
     TournamentRoundInsight,
     calculate_token_budget,
 )
-from card_tcg_ia.ai.providers import MultiProviderLLMGateway
+from card_tcg_ia.ai.providers import LLMGenerationResult, MultiProviderLLMGateway
 from card_tcg_ia.ai.strategist import HeuristicStrategist
 from card_tcg_ia.ai.tcg_prompts import (
     build_compact_board_digest,
@@ -95,7 +97,7 @@ class TacticalCopilotEngine:
     """
     Asistente Táctico Multi-TCG que acompaña al jugador durante duelos y torneos:
     combina validación heurística, memoria evolutiva (jugador/rival/torneo),
-    Gateway Multi-LLM, conectores de Agentes Externos y puente MCP.
+    guardrails de cuota/cooldown, Gateway Multi-LLM, Agentes Externos y puente MCP.
     """
 
     def __init__(
@@ -154,6 +156,30 @@ class TacticalCopilotEngine:
                     continue
         return _normalize_heuristic_move(None)
 
+    def _guardrail_fallback_result(
+        self,
+        fallback_payload: dict[str, Any],
+        *,
+        mode: AssistantMode,
+        reason: str,
+    ) -> LLMGenerationResult:
+        return LLMGenerationResult(
+            raw_text="",
+            parsed_json=fallback_payload,
+            telemetry=TokenUsageMetrics(
+                provider_id=AIProviderKind.HEURISTIC_LOCAL,
+                model_id="heuristic-v1",
+                interaction_mode=mode,
+                prompt_tokens=0,
+                completion_tokens=0,
+                total_tokens=0,
+                estimated_cost_usd=0.0,
+                latency_ms=0.1,
+                fallback_triggered=True,
+                fallback_reason=reason,
+            ),
+        )
+
     def advise_on_state(
         self,
         state: Any,
@@ -167,13 +193,12 @@ class TacticalCopilotEngine:
         model_override: str | None = None,
         bypass_cache: bool = False,
     ) -> AssistantAdviceResponse:
-        """Genera recomendación táctica adaptada al TCG activo, jugador y rival."""
+        """Genera recomendación táctica aplicando caché, cooldown y límite de llamadas por duelo."""
         tcg_id = str(getattr(state, "tcg_id", "generic")).lower()
         game_id = str(getattr(state, "game_id", "local-duel"))
         active_pid = str(getattr(state, "active_player_id", "player_1"))
         p_key = player_key or active_pid
 
-        # Detectar clave del rival si existe en el estado
         detected_opp = opponent_key
         if not detected_opp:
             players_obj = getattr(state, "players", {})
@@ -185,8 +210,10 @@ class TacticalCopilotEngine:
 
         board_digest = build_compact_board_digest(state, perspective_player_id=p_key)
         state_hash = compute_board_state_hash(board_digest, mode)
-        cache_key = f"{tcg_id}:{p_key}:{provider_override or self.settings.ai_provider}:{state_hash}"
+        target_provider = self.gateway.resolve_provider_kind(provider_override)
+        cache_key = f"{tcg_id}:{p_key}:{target_provider.value}:{state_hash}"
 
+        # 1. Si el tablero exacto ya está en caché, retornar sin consumir cuota ni inflar contadores
         if not bypass_cache and not extra_question:
             cached = self.memory.get_cached_advice(cache_key)
             if cached:
@@ -218,28 +245,58 @@ class TacticalCopilotEngine:
             "narration_line": "¡El pulso del duelo cambia: ejecuta tu jugada con precisión!",
         }
 
-        budget = DEFAULT_TOKEN_BUDGETS[mode]
-        sliced_events = (recent_events or [])[-budget.max_recent_events :]
-        system_prompt = build_system_prompt(tcg_id, mode)
-        user_prompt = build_user_prompt(
-            board_digest=board_digest,
-            heuristic_baseline=baseline,
-            player_profile=player_profile,
-            opponent_scouting=scouting_report,
-            recent_events=sliced_events,
-            extra_question=extra_question,
-        )
+        # 2. Verificar guardrails de cuota por duelo y cooldown antes de invocar un LLM externo
+        cooldown_scope = f"{game_id}:{p_key}:{mode.value}"
+        max_calls = max(1, int(self.settings.ai_max_calls_per_duel))
+        cooldown_sec = max(0, int(self.settings.ai_cooldown_seconds))
 
-        llm_res = self.gateway.generate_structured_advice(
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            fallback_payload=fallback_payload,
-            mode=mode,
-            provider_override=provider_override,
-            model_override=model_override,
-        )
+        if target_provider != AIProviderKind.HEURISTIC_LOCAL:
+            used_calls = self.memory.get_duel_llm_call_count(game_id)
+            if used_calls >= max_calls:
+                llm_res = self._guardrail_fallback_result(
+                    fallback_payload,
+                    mode=mode,
+                    reason=f"max_calls_per_duel_exceeded:{max_calls}",
+                )
+            elif not bypass_cache and cooldown_sec > 0 and self.memory.is_in_cooldown(cooldown_scope):
+                llm_res = self._guardrail_fallback_result(
+                    fallback_payload,
+                    mode=mode,
+                    reason=f"cooldown_active:{cooldown_sec}s",
+                )
+            else:
+                budget = DEFAULT_TOKEN_BUDGETS[mode]
+                sliced_events = (recent_events or [])[-budget.max_recent_events :]
+                system_prompt = build_system_prompt(tcg_id, mode)
+                user_prompt = build_user_prompt(
+                    board_digest=board_digest,
+                    heuristic_baseline=baseline,
+                    player_profile=player_profile,
+                    opponent_scouting=scouting_report,
+                    recent_events=sliced_events,
+                    extra_question=extra_question,
+                )
+                llm_res = self.gateway.generate_structured_advice(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    fallback_payload=fallback_payload,
+                    mode=mode,
+                    provider_override=provider_override,
+                    model_override=model_override,
+                )
+                if not llm_res.telemetry.fallback_triggered:
+                    self.memory.increment_duel_llm_call_count(game_id)
+                    self.memory.mark_cooldown(cooldown_scope, cooldown_sec)
+        else:
+            llm_res = self.gateway.generate_structured_advice(
+                system_prompt="",
+                user_prompt="",
+                fallback_payload=fallback_payload,
+                mode=mode,
+                provider_override=AIProviderKind.HEURISTIC_LOCAL.value,
+            )
+
         data = {**fallback_payload, **llm_res.parsed_json}
-
         risk = _resolve_risk_level(data.get("risk_level"), board_digest, p_key)
         orb_state = _determine_orb_state(mode, risk)
 
@@ -270,7 +327,6 @@ class TacticalCopilotEngine:
             telemetry=llm_res.telemetry,
         )
 
-        # Incrementar contador de sugerencias ofrecidas al jugador y guardar telemetría
         player_profile.suggestions_offered += 1
         self.memory.upsert_player_profile(player_profile)
         self.memory.record_telemetry(
@@ -279,11 +335,16 @@ class TacticalCopilotEngine:
             metrics=llm_res.telemetry,
             orb_state=orb_state,
         )
-        self.memory.set_cached_advice(
-            cache_key,
-            advice.model_dump(mode="json"),
-            ttl_seconds=max(10, self.settings.ai_cooldown_seconds * 10),
-        )
+        # Solo cacheamos respuestas definitivas (no fallbacks transitorios por cooldown)
+        if not (
+            llm_res.telemetry.fallback_reason
+            and llm_res.telemetry.fallback_reason.startswith("cooldown_active:")
+        ):
+            self.memory.set_cached_advice(
+                cache_key,
+                advice.model_dump(mode="json"),
+                ttl_seconds=max(10, cooldown_sec * 10),
+            )
         return advice
 
     def complete_match_and_learn(
@@ -293,6 +354,7 @@ class TacticalCopilotEngine:
         opponent_key: str,
         tcg_id: str,
         won: bool,
+        is_draw: bool = False,
         detected_playstyle: str | None = None,
         player_archetype: str | None = None,
         opponent_archetype: str | None = None,
@@ -302,15 +364,15 @@ class TacticalCopilotEngine:
         opponent_threats: list[str] | None = None,
         followed_suggestions_delta: int = 0,
     ) -> tuple[PlayerLearningProfile, OpponentScoutingReport]:
-        """Registra el resultado de una partida para evolucionar memoria del jugador y del rival."""
-        memo = (
-            f"Último duelo en {tcg_id}: {'Victoria' if won else 'Derrota'} vs {opponent_key}."
-        )
+        """Registra el resultado de una partida (victoria, derrota o empate) con precisión exacta."""
+        outcome_label = "Empate" if is_draw else ("Victoria" if won else "Derrota")
+        memo = f"Último duelo en {tcg_id}: {outcome_label} vs {opponent_key}."
         return self.memory.record_match_learning(
             player_key=player_key,
             opponent_key=opponent_key,
             tcg_id=tcg_id.lower(),
             won=won,
+            is_draw=is_draw,
             detected_playstyle=detected_playstyle,
             player_archetype=player_archetype,
             opponent_archetype=opponent_archetype,

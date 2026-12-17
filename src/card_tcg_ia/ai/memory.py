@@ -1,12 +1,10 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any
 
 from card_tcg_ia.ai.models import (
-    AIProviderKind,
-    AgentConnectorKind,
-    AssistantMode,
     OpponentScoutingReport,
     OrbVisualState,
     PlayerLearningProfile,
@@ -47,7 +45,7 @@ def _merge_unique(existing: list[str], incoming: list[str], max_items: int = 8) 
 class CoachMemoryStore:
     """
     Almacén híbrido (PostgreSQL + Redis con respaldo en RAM) para:
-    1. Caché táctica por hash de tablero en Redis (ahorro de tokens y protección anti-429).
+    1. Caché táctica por hash de tablero y guardrails de cuota/cooldown en Redis.
     2. Perfil evolutivo del jugador por TCG (`ai_player_profiles`).
     3. Scouting acumulado del rival (`ai_opponent_scouting`).
     4. Aprendizaje por ronda de torneo (`ai_tournament_insights`).
@@ -64,25 +62,34 @@ class CoachMemoryStore:
         self.enable_external_io = enable_external_io
         self._pg_dsn = _normalize_pg_dsn(self.settings.database_url)
 
-        # Respaldo local en memoria (activo en tests unitarios o modo CLI sin Docker)
         self._ram_cache: dict[str, str] = {}
+        self._ram_duel_calls: dict[str, int] = {}
+        self._ram_cooldown_until: dict[str, float] = {}
         self._ram_profiles: dict[tuple[str, str], PlayerLearningProfile] = {}
         self._ram_scouting: dict[tuple[str, str, str], OpponentScoutingReport] = {}
         self._ram_tournaments: list[TournamentRoundInsight] = []
         self._ram_telemetry: list[dict[str, Any]] = []
 
+    def _redis_client(self) -> Any | None:
+        if not self.enable_external_io or redis is None:
+            return None
+        try:
+            return redis.Redis.from_url(
+                self.settings.redis_url,
+                decode_responses=True,
+                socket_connect_timeout=0.8,
+            )
+        except Exception:
+            return None
+
     # ------------------------------------------------------------------
-    # CACHÉ TÁCTICA DE CORTO PLAZO (REDIS -> RAM FALLBACK)
+    # CACHÉ TÁCTICA Y GUARDRAILS DE CUOTA / COOLDOWN (REDIS -> RAM)
     # ------------------------------------------------------------------
     def get_cached_advice(self, cache_key: str) -> dict[str, Any] | None:
         raw: str | None = None
-        if self.enable_external_io and redis is not None:
+        client = self._redis_client()
+        if client is not None:
             try:
-                client = redis.Redis.from_url(
-                    self.settings.redis_url,
-                    decode_responses=True,
-                    socket_connect_timeout=0.8,
-                )
                 val = client.get(f"tcg:ai:advice:{cache_key}")
                 if isinstance(val, str):
                     raw = val
@@ -108,14 +115,60 @@ class CoachMemoryStore:
     ) -> None:
         serialized = json.dumps(payload, ensure_ascii=False, default=str)
         self._ram_cache[cache_key] = serialized
-        if self.enable_external_io and redis is not None:
+        client = self._redis_client()
+        if client is not None:
             try:
-                client = redis.Redis.from_url(
-                    self.settings.redis_url,
-                    decode_responses=True,
-                    socket_connect_timeout=0.8,
-                )
                 client.setex(f"tcg:ai:advice:{cache_key}", max(5, ttl_seconds), serialized)
+            except Exception:
+                pass
+
+    def get_duel_llm_call_count(self, game_id: str) -> int:
+        client = self._redis_client()
+        if client is not None:
+            try:
+                val = client.get(f"tcg:ai:duel_calls:{game_id}")
+                if val is not None:
+                    count = int(val)
+                    self._ram_duel_calls[game_id] = count
+                    return count
+            except Exception:
+                pass
+        return self._ram_duel_calls.get(game_id, 0)
+
+    def increment_duel_llm_call_count(self, game_id: str, ttl_seconds: int = 7200) -> int:
+        new_count = self._ram_duel_calls.get(game_id, 0) + 1
+        self._ram_duel_calls[game_id] = new_count
+        client = self._redis_client()
+        if client is not None:
+            try:
+                rkey = f"tcg:ai:duel_calls:{game_id}"
+                new_count = int(client.incr(rkey))
+                client.expire(rkey, ttl_seconds)
+                self._ram_duel_calls[game_id] = new_count
+            except Exception:
+                pass
+        return new_count
+
+    def is_in_cooldown(self, scope_key: str) -> bool:
+        now = time.monotonic()
+        client = self._redis_client()
+        if client is not None:
+            try:
+                if client.exists(f"tcg:ai:cooldown:{scope_key}"):
+                    return True
+            except Exception:
+                pass
+        until = self._ram_cooldown_until.get(scope_key, 0.0)
+        return now < until
+
+    def mark_cooldown(self, scope_key: str, cooldown_seconds: int) -> None:
+        if cooldown_seconds <= 0:
+            return
+        self._ram_cooldown_until[scope_key] = time.monotonic() + float(cooldown_seconds)
+        client = self._redis_client()
+        if client is not None:
+            try:
+                client.setex(f"tcg:ai:cooldown:{scope_key}", cooldown_seconds, "1")
             except Exception:
                 pass
 
@@ -130,10 +183,10 @@ class CoachMemoryStore:
                     with conn.cursor() as cur:
                         cur.execute(
                             """
-                            SELECT playstyle, matches_analyzed, suggestions_offered,
-                                   suggestions_followed, preferred_archetypes,
-                                   recurring_mistakes, tactical_strengths,
-                                   win_rate, summary_memo
+                            SELECT playstyle, matches_analyzed, wins_count, draws_count,
+                                   suggestions_offered, suggestions_followed,
+                                   preferred_archetypes, recurring_mistakes,
+                                   tactical_strengths, win_rate, summary_memo
                             FROM ai_player_profiles
                             WHERE player_key = %s AND tcg_id = %s
                             """,
@@ -146,13 +199,15 @@ class CoachMemoryStore:
                                 tcg_id=tcg_id,
                                 playstyle=str(row[0]),
                                 matches_analyzed=int(row[1]),
-                                suggestions_offered=int(row[2]),
-                                suggestions_followed=int(row[3]),
-                                preferred_archetypes=list(row[4] or []),
-                                recurring_mistakes=list(row[5] or []),
-                                tactical_strengths=list(row[6] or []),
-                                win_rate=float(row[7]),
-                                summary_memo=str(row[8] or ""),
+                                wins_count=int(row[2]),
+                                draws_count=int(row[3]),
+                                suggestions_offered=int(row[4]),
+                                suggestions_followed=int(row[5]),
+                                preferred_archetypes=list(row[6] or []),
+                                recurring_mistakes=list(row[7] or []),
+                                tactical_strengths=list(row[8] or []),
+                                win_rate=float(row[9]),
+                                summary_memo=str(row[10] or ""),
                             )
                             self._ram_profiles[key] = profile
                             return profile
@@ -174,16 +229,19 @@ class CoachMemoryStore:
                             """
                             INSERT INTO ai_player_profiles (
                                 player_key, tcg_id, playstyle, matches_analyzed,
-                                suggestions_offered, suggestions_followed,
-                                preferred_archetypes, recurring_mistakes,
-                                tactical_strengths, win_rate, summary_memo, updated_at
+                                wins_count, draws_count, suggestions_offered,
+                                suggestions_followed, preferred_archetypes,
+                                recurring_mistakes, tactical_strengths,
+                                win_rate, summary_memo, updated_at
                             ) VALUES (
-                                %s, %s, %s, %s, %s, %s,
+                                %s, %s, %s, %s, %s, %s, %s, %s,
                                 %s::jsonb, %s::jsonb, %s::jsonb, %s, %s, NOW()
                             )
                             ON CONFLICT (player_key, tcg_id) DO UPDATE SET
                                 playstyle = EXCLUDED.playstyle,
                                 matches_analyzed = EXCLUDED.matches_analyzed,
+                                wins_count = EXCLUDED.wins_count,
+                                draws_count = EXCLUDED.draws_count,
                                 suggestions_offered = EXCLUDED.suggestions_offered,
                                 suggestions_followed = EXCLUDED.suggestions_followed,
                                 preferred_archetypes = EXCLUDED.preferred_archetypes,
@@ -198,6 +256,8 @@ class CoachMemoryStore:
                                 profile.tcg_id,
                                 profile.playstyle,
                                 profile.matches_analyzed,
+                                profile.wins_count,
+                                profile.draws_count,
                                 profile.suggestions_offered,
                                 profile.suggestions_followed,
                                 json.dumps(profile.preferred_archetypes, ensure_ascii=False),
@@ -219,6 +279,7 @@ class CoachMemoryStore:
         opponent_key: str,
         tcg_id: str,
         won: bool,
+        is_draw: bool = False,
         detected_playstyle: str | None = None,
         player_archetype: str | None = None,
         opponent_archetype: str | None = None,
@@ -229,15 +290,21 @@ class CoachMemoryStore:
         followed_suggestions_delta: int = 0,
         summary_memo: str = "",
     ) -> tuple[PlayerLearningProfile, OpponentScoutingReport]:
-        """Actualiza simultáneamente lo aprendido del jugador y del rival al cerrar un duelo."""
+        """Actualiza con contadores exactos lo aprendido del jugador y del rival al cerrar un duelo."""
         profile = self.get_player_profile(player_key, tcg_id)
-        prev_matches = profile.matches_analyzed
-        prev_wins_est = round((profile.win_rate / 100.0) * prev_matches)
-        new_total = prev_matches + 1
-        new_wins = prev_wins_est + (1 if won else 0)
 
-        profile.matches_analyzed = new_total
-        profile.win_rate = round((new_wins / new_total) * 100.0, 2)
+        # Migrar perfiles antiguos si matches_analyzed > 0 pero wins_count aún era 0 con win_rate > 0
+        if profile.matches_analyzed > 0 and profile.wins_count == 0 and profile.win_rate > 0.0:
+            profile.wins_count = round((profile.win_rate / 100.0) * profile.matches_analyzed)
+
+        profile.matches_analyzed += 1
+        if is_draw:
+            profile.draws_count += 1
+        elif won:
+            profile.wins_count += 1
+
+        profile.win_rate = round((profile.wins_count / profile.matches_analyzed) * 100.0, 2)
+
         if detected_playstyle:
             profile.playstyle = detected_playstyle
         if player_archetype:
@@ -250,7 +317,7 @@ class CoachMemoryStore:
             profile.tactical_strengths = _merge_unique(profile.tactical_strengths, new_strengths)
         if followed_suggestions_delta > 0:
             profile.suggestions_followed = min(
-                max(profile.suggestions_offered, followed_suggestions_delta),
+                max(profile.suggestions_offered, profile.suggestions_followed + followed_suggestions_delta),
                 profile.suggestions_followed + followed_suggestions_delta,
             )
         if summary_memo:
@@ -258,15 +325,14 @@ class CoachMemoryStore:
         self.upsert_player_profile(profile)
 
         scouting = self.get_opponent_scouting(player_key, opponent_key, tcg_id)
-        if scouting.wins_against == 0 and scouting.losses_against == 0:
-            scouting.encounters = 1
-        else:
-            scouting.encounters += 1
-
-        if won:
+        prior_recorded = scouting.wins_against + scouting.losses_against + scouting.draws_against
+        if is_draw:
+            scouting.draws_against += 1
+        elif won:
             scouting.wins_against += 1
         else:
             scouting.losses_against += 1
+        scouting.encounters = max(scouting.encounters if prior_recorded > 0 else 0, prior_recorded) + 1
 
         if opponent_archetype and opponent_archetype != "unknown":
             scouting.detected_archetype = opponent_archetype
@@ -296,7 +362,7 @@ class CoachMemoryStore:
                     with conn.cursor() as cur:
                         cur.execute(
                             """
-                            SELECT encounters, wins_against, losses_against,
+                            SELECT encounters, wins_against, losses_against, draws_against,
                                    detected_archetype, aggression_score,
                                    observed_patterns, key_threat_cards, counter_strategy
                             FROM ai_opponent_scouting
@@ -313,11 +379,12 @@ class CoachMemoryStore:
                                 encounters=int(row[0]),
                                 wins_against=int(row[1]),
                                 losses_against=int(row[2]),
-                                detected_archetype=str(row[3]),
-                                aggression_score=float(row[4]),
-                                observed_patterns=list(row[5] or []),
-                                key_threat_cards=list(row[6] or []),
-                                counter_strategy=str(row[7] or ""),
+                                draws_against=int(row[3]),
+                                detected_archetype=str(row[4]),
+                                aggression_score=float(row[5]),
+                                observed_patterns=list(row[6] or []),
+                                key_threat_cards=list(row[7] or []),
+                                counter_strategy=str(row[8] or ""),
                             )
                             self._ram_scouting[key] = report
                             return report
@@ -343,17 +410,19 @@ class CoachMemoryStore:
                             """
                             INSERT INTO ai_opponent_scouting (
                                 player_key, opponent_key, tcg_id, encounters,
-                                wins_against, losses_against, detected_archetype,
-                                aggression_score, observed_patterns, key_threat_cards,
+                                wins_against, losses_against, draws_against,
+                                detected_archetype, aggression_score,
+                                observed_patterns, key_threat_cards,
                                 counter_strategy, updated_at
                             ) VALUES (
-                                %s, %s, %s, %s, %s, %s, %s, %s,
+                                %s, %s, %s, %s, %s, %s, %s, %s, %s,
                                 %s::jsonb, %s::jsonb, %s, NOW()
                             )
                             ON CONFLICT (player_key, opponent_key, tcg_id) DO UPDATE SET
                                 encounters = EXCLUDED.encounters,
                                 wins_against = EXCLUDED.wins_against,
                                 losses_against = EXCLUDED.losses_against,
+                                draws_against = EXCLUDED.draws_against,
                                 detected_archetype = EXCLUDED.detected_archetype,
                                 aggression_score = EXCLUDED.aggression_score,
                                 observed_patterns = EXCLUDED.observed_patterns,
@@ -368,6 +437,7 @@ class CoachMemoryStore:
                                 report.encounters,
                                 report.wins_against,
                                 report.losses_against,
+                                report.draws_against,
                                 report.detected_archetype,
                                 report.aggression_score,
                                 json.dumps(report.observed_patterns, ensure_ascii=False),

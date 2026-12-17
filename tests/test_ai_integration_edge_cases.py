@@ -167,3 +167,44 @@ def test_live_postgres_telemetry_and_redis_roundtrip_when_connected() -> None:
         with conn.cursor() as cur:
             cur.execute("DELETE FROM duel_sessions WHERE game_id = %s", (game_id,))
         conn.commit()
+
+def test_live_postgres_telemetry_and_redis_roundtrip_when_connected() -> None:
+    infra = app_module._check_infrastructure()
+    if infra["postgres"] != "connected" or infra["redis"] != "connected":
+        return
+
+    game_id = "edge-live-roundtrip-01"
+    r_client = SESSION_STORE._redis_client()
+
+    try:
+        state = _sample_state(game_id=game_id, turn=3)
+        SESSION_STORE.save_duel(
+            tcg_id="duel_monsters",
+            state=state,
+            narration=["Inicio de prueba en vivo"],
+        )
+
+        assert r_client is not None
+        assert r_client.get(f"tcg:duel:session:{game_id}") is not None
+
+        # Borrar Redis y RAM para validar lectura directa desde PostgreSQL
+        r_client.delete(f"tcg:duel:session:{game_id}")
+        _ACTIVE_SESSIONS.pop(game_id, None)
+        SESSION_STORE._ram_snapshots.pop(game_id, None)
+
+        restored = SESSION_STORE.load_duel_envelope(game_id)
+        assert restored is not None
+        assert restored["game_id"] == game_id
+        assert restored["turn_number"] == 3
+    finally:
+        if r_client is not None:
+            r_client.delete(f"tcg:duel:session:{game_id}")
+        _ACTIVE_SESSIONS.pop(game_id, None)
+        SESSION_STORE._ram_snapshots.pop(game_id, None)
+
+        import psycopg
+
+        with psycopg.connect(SESSION_STORE.pg_dsn, connect_timeout=2) as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM duel_sessions WHERE game_id = %s", (game_id,))
+            conn.commit()        

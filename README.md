@@ -33,7 +33,7 @@
 - **Catalog, Search CLI & DB Version Check (`ygoprodeck_client.py`, `ygo_catalog.py`, `ygo_search_cli.py`, `pokemon/catalog.py`, `magic/scryfall_client.py`):** **YGOPRODeck API** client (`cardinfo.php`, `cardsets.php`), local caching and set/card synchronization, local card artwork download/opening, automatic catalog version checking, and **Pokémon TCG** / **Magic: The Gathering** catalog support.
 - **Unified Player & Tournament Hub (`user_hub.py`, `ygo_hub_cli.py`):** Player profile, decklist and collection import (supporting lists exported from games such as *Master Duel* and *Pokémon TCG Live*), card enrichment with catalog stats and artwork, Pokémon deck validation, match tracking, and tournament rounds and standings.
 - **Automated Tests & CI (`pytest`, `.github/workflows/tests.yml`):** 59 unit and integration tests passing locally and inside Docker (`docker compose exec api pytest -q`), running automatically via GitHub Actions.
-
+- **License & Intellectual Property (`LICENSE`):** Public open-source repository on GitHub welcoming community contributions while retaining intellectual property rights with Douglas López Fernández and prohibiting unauthorized commercial use, sale, or monetization without prior written permission.
 ### Container Services & Default Ports
 
 | Service | Container Name | Image / Stack | Default Port | Purpose |

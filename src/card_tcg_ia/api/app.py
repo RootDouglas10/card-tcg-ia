@@ -25,6 +25,8 @@ from card_tcg_ia.plugins.magic.scryfall_client import ScryfallCatalogClient
 from card_tcg_ia.plugins.pokemon.catalog import PokemonCatalogClient
 from card_tcg_ia.plugins.ygoprodeck_client import YGOProDeckClient
 
+from card_tcg_ia.api.auth_router import router as auth_router
+
 settings = get_settings()
 SESSION_STORE = DuelSessionStore(settings=settings)
 
@@ -337,3 +339,4 @@ def _resolve_active_duel_for_ai(game_id: str) -> tuple[Any, list[Any]] | None:
 
 
 app.include_router(build_ai_router(session_resolver=_resolve_active_duel_for_ai))
+app.include_router(auth_router)

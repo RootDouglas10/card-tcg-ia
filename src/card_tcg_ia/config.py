@@ -15,7 +15,7 @@ def _env_bool(name: str, default: bool) -> bool:
 
 
 class AppSettings(BaseModel):
-    """Configuración centralizada de infraestructura, catálogos, LLMs y Agentes."""
+    """Configuración centralizada de infraestructura, seguridad, catálogos, LLMs y Agentes."""
 
     # Infraestructura base
     app_env: str = Field(default="development")
@@ -28,6 +28,19 @@ class AppSettings(BaseModel):
     catalog_cache_dir: Path = Field(default=Path(".cache"))
     catalog_ttl_seconds: int = Field(default=86400)
     pokemon_tcg_api_key: str | None = Field(default=None)
+
+    # Seguridad, Autenticación JWT y Bóveda BYOK
+    jwt_secret_key: str = Field(
+        default="dev-only-change-me-jwt-secret-key-min-32-bytes-long"
+    )
+    jwt_access_expire_minutes: int = Field(default=30)
+    jwt_refresh_expire_days: int = Field(default=14)
+    master_encryption_key: str = Field(
+        default="dev-only-change-me-master-vault-key-32-bytes"
+    )
+    auth_max_failed_attempts: int = Field(default=5)
+    auth_lockout_minutes: int = Field(default=15)
+    auth_min_age_years: int = Field(default=13)
 
     # Selección y guardrails del Asistente IA
     ai_provider: str = Field(default="gemini")
@@ -90,6 +103,17 @@ def build_settings_from_env() -> AppSettings:
         catalog_cache_dir=Path(os.getenv("CATALOG_CACHE_DIR", ".cache")),
         catalog_ttl_seconds=int(os.getenv("CATALOG_TTL_SECONDS", "86400")),
         pokemon_tcg_api_key=os.getenv("POKEMON_TCG_API_KEY") or None,
+        jwt_secret_key=os.getenv(
+            "JWT_SECRET_KEY", "dev-only-change-me-jwt-secret-key-min-32-bytes-long"
+        ),
+        jwt_access_expire_minutes=int(os.getenv("JWT_ACCESS_EXPIRE_MINUTES", "30")),
+        jwt_refresh_expire_days=int(os.getenv("JWT_REFRESH_EXPIRE_DAYS", "14")),
+        master_encryption_key=os.getenv(
+            "MASTER_ENCRYPTION_KEY", "dev-only-change-me-master-vault-key-32-bytes"
+        ),
+        auth_max_failed_attempts=int(os.getenv("AUTH_MAX_FAILED_ATTEMPTS", "5")),
+        auth_lockout_minutes=int(os.getenv("AUTH_LOCKOUT_MINUTES", "15")),
+        auth_min_age_years=int(os.getenv("AUTH_MIN_AGE_YEARS", "13")),
         ai_provider=os.getenv("AI_PROVIDER", "gemini").strip().lower(),
         ai_model=os.getenv("AI_MODEL", "gemini-2.5-flash").strip(),
         ai_agent_connector=os.getenv("AI_AGENT_CONNECTOR", "none").strip().lower(),

@@ -27,6 +27,9 @@ from card_tcg_ia.ai.tcg_prompts import (
     compute_board_state_hash,
 )
 from card_tcg_ia.config import AppSettings, get_settings
+from card_tcg_ia.core.chains import summarize_board_chain_risks
+from card_tcg_ia.core.fog_of_war import apply_fog_of_war
+from card_tcg_ia.core.models import GameState
 
 
 def _normalize_heuristic_move(raw_suggestion: Any) -> dict[str, Any]:
@@ -91,6 +94,17 @@ def _determine_orb_state(mode: AssistantMode, risk: RiskLevel) -> OrbVisualState
     if mode == AssistantMode.OPPONENT_READ:
         return OrbVisualState.OPPONENT_PATTERN_DETECTED
     return OrbVisualState.TACTICAL_SUGGESTION
+
+
+def _resolve_gateway_transport(gateway: MultiProviderLLMGateway) -> Any | None:
+    for attr_name in ("transport", "_transport", "_http_transport"):
+        candidate = getattr(gateway, attr_name, None)
+        if callable(candidate):
+            return candidate
+    for attr_name, attr_val in vars(gateway).items():
+        if "transport" in attr_name and callable(attr_val):
+            return attr_val
+    return None
 
 
 class TacticalCopilotEngine:
@@ -191,29 +205,50 @@ class TacticalCopilotEngine:
         extra_question: str | None = None,
         provider_override: str | None = None,
         model_override: str | None = None,
+        user_api_key: str | None = None,
         bypass_cache: bool = False,
     ) -> AssistantAdviceResponse:
-        """Genera recomendación táctica aplicando caché, cooldown y límite de llamadas por duelo."""
+        """Genera recomendación táctica por jugador con Niebla de Guerra, análisis de cadenas y BYOK."""
         tcg_id = str(getattr(state, "tcg_id", "generic")).lower()
         game_id = str(getattr(state, "game_id", "local-duel"))
         active_pid = str(getattr(state, "active_player_id", "player_1"))
         p_key = player_key or active_pid
 
+        # 0. Aplicar Niebla de Guerra estricta desde el asiento del jugador consultante
+        visible_state = (
+            apply_fog_of_war(state, p_key) if isinstance(state, GameState) else state
+        )
+
         detected_opp = opponent_key
         if not detected_opp:
-            players_obj = getattr(state, "players", {})
+            players_obj = getattr(visible_state, "players", {})
             if isinstance(players_obj, dict):
                 others = [str(k) for k in players_obj.keys() if str(k) != p_key]
                 detected_opp = others[0] if others else "opponent_1"
             else:
                 detected_opp = "opponent_1"
 
-        board_digest = build_compact_board_digest(state, perspective_player_id=p_key)
-        state_hash = compute_board_state_hash(board_digest, mode)
-        target_provider = self.gateway.resolve_provider_kind(provider_override)
-        cache_key = f"{tcg_id}:{p_key}:{target_provider.value}:{state_hash}"
+        # Seleccionar gateway (global o efímero con la API Key personal BYOK del jugador)
+        active_gateway = self.gateway
+        target_provider = active_gateway.resolve_provider_kind(provider_override)
+        if user_api_key and target_provider != AIProviderKind.HEURISTIC_LOCAL:
+            key_field = f"{target_provider.value}_api_key"
+            if hasattr(self.settings, key_field):
+                scoped_settings = self.settings.model_copy(update={key_field: user_api_key})
+                active_gateway = MultiProviderLLMGateway(
+                    settings=scoped_settings,
+                    transport=_resolve_gateway_transport(self.gateway),
+                )
 
-        # 1. Si el tablero exacto ya está en caché, retornar sin consumir cuota ni inflar contadores
+        board_digest = build_compact_board_digest(visible_state, perspective_player_id=p_key)
+        if isinstance(visible_state, GameState):
+            board_digest["chain_analysis"] = summarize_board_chain_risks(visible_state, p_key)
+
+        state_hash = compute_board_state_hash(board_digest, mode)
+        byok_tag = "byok" if user_api_key else "srv"
+        cache_key = f"{tcg_id}:{p_key}:{target_provider.value}:{byok_tag}:{state_hash}"
+
+        # 1. Si el tablero visible exacto ya está en caché para este jugador, retornar sin gastar cuota
         if not bypass_cache and not extra_question:
             cached = self.memory.get_cached_advice(cache_key)
             if cached:
@@ -221,7 +256,8 @@ class TacticalCopilotEngine:
 
         player_profile = self.memory.get_player_profile(p_key, tcg_id)
         scouting_report = self.memory.get_opponent_scouting(p_key, detected_opp, tcg_id)
-        baseline = self._extract_heuristic_baseline(state, p_key)
+        baseline = self._extract_heuristic_baseline(visible_state, p_key)
+        chain_note = (board_digest.get("chain_analysis") or {}).get("tactical_chain_note", "")
 
         risk_fallback = _resolve_risk_level(None, board_digest, p_key)
         fallback_payload: dict[str, Any] = {
@@ -230,11 +266,13 @@ class TacticalCopilotEngine:
             "card_id": baseline.get("card_id"),
             "card_name": baseline.get("card_name"),
             "rationale": baseline["rationale"],
-            "expected_impact": "Mantiene ventaja de tempo respetando reglas del turno actual.",
+            "expected_impact": (
+                f"Mantiene ventaja de tempo respetando reglas del turno actual. {chain_note}".strip()
+            ),
             "risk_level": risk_fallback.value,
             "opponent_read": (
                 f"Arquetipo rival estimado: {scouting_report.detected_archetype} "
-                f"(agresión {scouting_report.aggression_score:.2f})."
+                f"(agresión {scouting_report.aggression_score:.2f}). {chain_note}".strip()
             ),
             "learning_note": (
                 f"Recuerda cuidar: {player_profile.recurring_mistakes[0]}"
@@ -245,13 +283,14 @@ class TacticalCopilotEngine:
             "narration_line": "¡El pulso del duelo cambia: ejecuta tu jugada con precisión!",
         }
 
-        # 2. Verificar guardrails de cuota por duelo y cooldown antes de invocar un LLM externo
+        # 2. Cuota independiente si es duelo sin asiento explícito o con asiento autenticado
+        quota_key = game_id if player_key is None else f"{game_id}:{p_key}"
         cooldown_scope = f"{game_id}:{p_key}:{mode.value}"
         max_calls = max(1, int(self.settings.ai_max_calls_per_duel))
         cooldown_sec = max(0, int(self.settings.ai_cooldown_seconds))
 
         if target_provider != AIProviderKind.HEURISTIC_LOCAL:
-            used_calls = self.memory.get_duel_llm_call_count(game_id)
+            used_calls = self.memory.get_duel_llm_call_count(quota_key)
             if used_calls >= max_calls:
                 llm_res = self._guardrail_fallback_result(
                     fallback_payload,
@@ -267,6 +306,11 @@ class TacticalCopilotEngine:
             else:
                 budget = DEFAULT_TOKEN_BUDGETS[mode]
                 sliced_events = (recent_events or [])[-budget.max_recent_events :]
+                enriched_question = (
+                    f"{extra_question or ''}\nContexto de Cadena/Pila: {chain_note}".strip()
+                    if chain_note
+                    else extra_question
+                )
                 system_prompt = build_system_prompt(tcg_id, mode)
                 user_prompt = build_user_prompt(
                     board_digest=board_digest,
@@ -274,9 +318,9 @@ class TacticalCopilotEngine:
                     player_profile=player_profile,
                     opponent_scouting=scouting_report,
                     recent_events=sliced_events,
-                    extra_question=extra_question,
+                    extra_question=enriched_question or None,
                 )
-                llm_res = self.gateway.generate_structured_advice(
+                llm_res = active_gateway.generate_structured_advice(
                     system_prompt=system_prompt,
                     user_prompt=user_prompt,
                     fallback_payload=fallback_payload,
@@ -285,10 +329,12 @@ class TacticalCopilotEngine:
                     model_override=model_override,
                 )
                 if not llm_res.telemetry.fallback_triggered:
-                    self.memory.increment_duel_llm_call_count(game_id)
+                    self.memory.increment_duel_llm_call_count(quota_key)
+                    if quota_key != game_id:
+                        self.memory.increment_duel_llm_call_count(game_id)
                     self.memory.mark_cooldown(cooldown_scope, cooldown_sec)
         else:
-            llm_res = self.gateway.generate_structured_advice(
+            llm_res = active_gateway.generate_structured_advice(
                 system_prompt="",
                 user_prompt="",
                 fallback_payload=fallback_payload,
@@ -335,7 +381,6 @@ class TacticalCopilotEngine:
             metrics=llm_res.telemetry,
             orb_state=orb_state,
         )
-        # Solo cacheamos respuestas definitivas (no fallbacks transitorios por cooldown)
         if not (
             llm_res.telemetry.fallback_reason
             and llm_res.telemetry.fallback_reason.startswith("cooldown_active:")

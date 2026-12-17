@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, status
 from pydantic import BaseModel, Field
 
@@ -12,7 +14,11 @@ from card_tcg_ia.social.models import (
     ExtendedDashboardMetrics,
     FavoriteCardRequest,
     GlobalFavoriteOrMostUsedCard,
+    MatchRecordRequest,
+    NotificationPreferencesRequest,
+    PresenceUpdateRequest,
     SearchScope,
+    TradeWishlistRequest,
     UniversalSearchResponse,
 )
 from card_tcg_ia.social.service import SocialPlatformService
@@ -84,6 +90,9 @@ def set_my_favorite_card(
 def universal_search_endpoint(
     q: str = Query(default=""),
     scope: SearchScope = Query(default="all"),
+    tcg_id: str | None = Query(default=None),
+    only_friends: bool = Query(default=False),
+    sort_by: Literal["relevance", "title"] = Query(default="relevance"),
     current_user: UserPublicProfile = Depends(get_current_user),
     store: UserAccountStore = Depends(get_account_store),
     social: SocialPlatformService = Depends(get_social_service),
@@ -103,7 +112,58 @@ def universal_search_endpoint(
         query=q,
         scope=scope,
         users_by_id=users_map,
+        tcg_id=tcg_id,
+        only_friends=only_friends,
+        sort_by=sort_by,
     )
+
+
+@router.get("/social/friends")
+def get_my_friends(
+    current_user: UserPublicProfile = Depends(get_current_user),
+    social: SocialPlatformService = Depends(get_social_service),
+) -> list[dict]:
+    return [f.model_dump(mode="json") for f in social.list_friends(current_user.user_id)]
+
+
+@router.delete("/social/friends/{friend_user_id}")
+def delete_my_friend(
+    friend_user_id: str,
+    current_user: UserPublicProfile = Depends(get_current_user),
+    social: SocialPlatformService = Depends(get_social_service),
+) -> dict[str, bool]:
+    removed = social.remove_friend(current_user.user_id, friend_user_id)
+    return {"removed": removed}
+
+
+@router.post("/social/blocks/{target_user_id}")
+def block_target_user(
+    target_user_id: str,
+    current_user: UserPublicProfile = Depends(get_current_user),
+    social: SocialPlatformService = Depends(get_social_service),
+) -> dict:
+    try:
+        return social.block_user(current_user.user_id, target_user_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.delete("/social/blocks/{target_user_id}")
+def unblock_target_user(
+    target_user_id: str,
+    current_user: UserPublicProfile = Depends(get_current_user),
+    social: SocialPlatformService = Depends(get_social_service),
+) -> dict:
+    return social.unblock_user(current_user.user_id, target_user_id)
+
+
+@router.patch("/social/presence")
+def update_my_presence(
+    payload: PresenceUpdateRequest,
+    current_user: UserPublicProfile = Depends(get_current_user),
+    social: SocialPlatformService = Depends(get_social_service),
+) -> dict:
+    return social.set_presence(current_user.user_id, payload.presence, payload.activity_note)
 
 
 @router.post("/social/friends/requests")
@@ -120,6 +180,8 @@ def create_friend_request(
             current_user.alias,
             users_by_id=store._users,
         )
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
@@ -156,6 +218,8 @@ def create_duel_invite(
             current_user.alias,
             users_by_id=store._users,
         )
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
@@ -175,6 +239,63 @@ def respond_duel_invite(
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@router.post("/social/matches")
+def create_match_record(
+    payload: MatchRecordRequest,
+    current_user: UserPublicProfile = Depends(get_current_user),
+    social: SocialPlatformService = Depends(get_social_service),
+) -> dict:
+    rec = social.record_match(
+        user_id=current_user.user_id,
+        opponent_user_id=payload.opponent_user_id,
+        tcg_id=payload.tcg_id,
+        outcome=payload.outcome,
+        deck_id=payload.deck_id,
+        duration_seconds=payload.duration_seconds,
+    )
+    return rec.model_dump(mode="json")
+
+
+@router.get("/social/matches")
+def get_my_match_history(
+    opponent_user_id: str | None = Query(default=None),
+    current_user: UserPublicProfile = Depends(get_current_user),
+    social: SocialPlatformService = Depends(get_social_service),
+) -> list[dict]:
+    items = social.list_match_history(current_user.user_id, opponent_user_id=opponent_user_id)
+    return [m.model_dump(mode="json") for m in items]
+
+
+@router.post("/social/binder-wishlist")
+def add_binder_or_wishlist(
+    payload: TradeWishlistRequest,
+    current_user: UserPublicProfile = Depends(get_current_user),
+    social: SocialPlatformService = Depends(get_social_service),
+) -> dict:
+    entry = social.add_trade_wishlist_entry(
+        user_id=current_user.user_id,
+        kind=payload.kind,
+        card_id=payload.card_id,
+        card_name=payload.card_name,
+        tcg_id=payload.tcg_id,
+        notes=payload.notes,
+    )
+    return entry.model_dump(mode="json")
+
+
+@router.get("/social/binder-wishlist/{target_user_id}")
+def view_user_binder_wishlist(
+    target_user_id: str,
+    current_user: UserPublicProfile = Depends(get_current_user),
+    social: SocialPlatformService = Depends(get_social_service),
+) -> list[dict]:
+    try:
+        items = social.get_friend_trade_wishlist(current_user.user_id, target_user_id)
+        return [w.model_dump(mode="json") for w in items]
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
 
 
 @router.post("/social/chat/messages", response_model=ChatMessageItem)
@@ -255,3 +376,31 @@ def mark_all_notifications_read_endpoint(
 ) -> dict[str, int]:
     marked = social.mark_all_notifications_read(current_user.user_id)
     return {"marked_read": marked}
+
+
+@router.get("/notifications/preferences")
+def get_my_notification_preferences(
+    current_user: UserPublicProfile = Depends(get_current_user),
+    social: SocialPlatformService = Depends(get_social_service),
+) -> dict:
+    return social.get_notification_preferences(current_user.user_id)
+
+
+@router.put("/notifications/preferences")
+def update_my_notification_preferences(
+    payload: NotificationPreferencesRequest,
+    current_user: UserPublicProfile = Depends(get_current_user),
+    social: SocialPlatformService = Depends(get_social_service),
+) -> dict:
+    return social.set_notification_preferences(
+        current_user.user_id, payload.muted_kinds, payload.notify_on_friend_online
+    )
+
+
+@router.post("/notifications/clear-read")
+def clear_my_read_notifications(
+    current_user: UserPublicProfile = Depends(get_current_user),
+    social: SocialPlatformService = Depends(get_social_service),
+) -> dict[str, int]:
+    removed = social.clear_read_notifications(current_user.user_id)
+    return {"removed": removed}

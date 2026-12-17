@@ -11,10 +11,16 @@ from card_tcg_ia.social.models import (
     DeckOverviewItem,
     ExpansionSummaryItem,
     ExtendedDashboardMetrics,
+    FriendEntry,
     GlobalFavoriteOrMostUsedCard,
     InviteStatus,
+    MatchOutcome,
+    MatchRecordItem,
     NotificationItem,
+    NotificationKind,
+    PresenceStatus,
     SearchScope,
+    TradeWishlistEntry,
     UniversalSearchResponse,
     UniversalSearchResultItem,
 )
@@ -38,7 +44,7 @@ _DEFAULT_EXPANSIONS: list[ExpansionSummaryItem] = [
 
 
 class SocialPlatformService:
-    """Gestiona avatares, mazos, expansiones, carta favorita global, buscador universal, amigos/duelos, chat y campana."""
+    """Gestiona perfil social ampliado, buscador universal, amigos/bloqueos, presencia, duelos, vitrina y campana."""
 
     def __init__(self, state_file_path: str | Path | None = None) -> None:
         self._state_path = Path(state_file_path) if state_file_path else None
@@ -47,10 +53,15 @@ class SocialPlatformService:
         self._decks: dict[str, list[DeckOverviewItem]] = {}
         self._expansions: dict[str, list[ExpansionSummaryItem]] = {}
         self._friends: dict[str, set[str]] = {}
+        self._blocked: dict[str, set[str]] = {}
+        self._presence: dict[str, tuple[PresenceStatus, str | None]] = {}
         self._friend_invites: dict[str, dict] = {}
         self._duel_invites: dict[str, dict] = {}
         self._chat_messages: list[ChatMessageItem] = []
         self._notifications: dict[str, list[NotificationItem]] = {}
+        self._notif_prefs: dict[str, dict] = {}
+        self._matches: dict[str, list[MatchRecordItem]] = {}
+        self._trade_wishlist: dict[str, list[TradeWishlistEntry]] = {}
         if self._state_path and self._state_path.exists():
             self._load_state()
 
@@ -64,11 +75,18 @@ class SocialPlatformService:
             "decks": {k: [d.model_dump(mode="json") for d in v] for k, v in self._decks.items()},
             "expansions": {k: [e.model_dump(mode="json") for e in v] for k, v in self._expansions.items()},
             "friends": {k: sorted(v) for k, v in self._friends.items()},
+            "blocked": {k: sorted(v) for k, v in self._blocked.items()},
+            "presence": {k: [v[0], v[1]] for k, v in self._presence.items()},
             "friend_invites": self._friend_invites,
             "duel_invites": self._duel_invites,
             "chat_messages": [m.model_dump(mode="json") for m in self._chat_messages],
             "notifications": {
                 k: [n.model_dump(mode="json") for n in v] for k, v in self._notifications.items()
+            },
+            "notif_prefs": self._notif_prefs,
+            "matches": {k: [m.model_dump(mode="json") for m in v] for k, v in self._matches.items()},
+            "trade_wishlist": {
+                k: [w.model_dump(mode="json") for w in v] for k, v in self._trade_wishlist.items()
             },
         }
         self._state_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
@@ -91,6 +109,12 @@ class SocialPlatformService:
             for k, v in raw.get("expansions", {}).items()
         }
         self._friends = {k: set(v) for k, v in raw.get("friends", {}).items()}
+        self._blocked = {k: set(v) for k, v in raw.get("blocked", {}).items()}
+        self._presence = {
+            k: (v[0], v[1] if len(v) > 1 else None)
+            for k, v in raw.get("presence", {}).items()
+            if isinstance(v, list) and len(v) >= 1
+        }
         self._friend_invites = dict(raw.get("friend_invites", {}))
         self._duel_invites = dict(raw.get("duel_invites", {}))
         self._chat_messages = [ChatMessageItem.model_validate(m) for m in raw.get("chat_messages", [])]
@@ -98,6 +122,17 @@ class SocialPlatformService:
             k: [NotificationItem.model_validate(n) for n in v]
             for k, v in raw.get("notifications", {}).items()
         }
+        self._notif_prefs = dict(raw.get("notif_prefs", {}))
+        self._matches = {
+            k: [MatchRecordItem.model_validate(m) for m in v]
+            for k, v in raw.get("matches", {}).items()
+        }
+        self._trade_wishlist = {
+            k: [TradeWishlistEntry.model_validate(w) for w in v]
+            for k, v in raw.get("trade_wishlist", {}).items()
+        }
+
+    # --- Dashboard y carta favorita global ---
 
     def get_avatar(self, user_id: str) -> str:
         return self._avatars.get(user_id, DEFAULT_AVATAR_URL)
@@ -206,6 +241,8 @@ class SocialPlatformService:
             favorite_or_most_used_card=fav_card,
         )
 
+    # --- Buscador universal con filtros avanzados y ordenamiento ---
+
     def universal_search(
         self,
         *,
@@ -213,13 +250,23 @@ class SocialPlatformService:
         query: str,
         scope: SearchScope,
         users_by_id: dict[str, dict],
+        tcg_id: str | None = None,
+        only_friends: bool = False,
+        sort_by: Literal["relevance", "title"] = "relevance",
     ) -> UniversalSearchResponse:
         q = query.strip().lower()
+        tcg_filter = tcg_id.strip().lower() if tcg_id else None
         friend_ids = self._friends.get(requester_id, set())
+        blocked_by_me = self._blocked.get(requester_id, set())
         items: list[UniversalSearchResultItem] = []
 
         def _matches(text: str) -> bool:
             return not q or q in text.lower()
+
+        def _matches_tcg(item_tcg: str | None) -> bool:
+            if not tcg_filter:
+                return True
+            return (item_tcg or "").lower() == tcg_filter
 
         if scope in ("all", "players"):
             seen_player_ids: set[str] = set()
@@ -231,45 +278,37 @@ class SocialPlatformService:
                     last_name = str(u.get("last_name") or "")
                     nat = str(u.get("nationality") or "")
                 else:
-                    uid = str(
-                        getattr(u, "user_id", None)
-                        or getattr(u, "id", None)
-                        or key
-                    )
-                    alias = str(
-                        getattr(u, "alias", None)
-                        or getattr(u, "username", None)
-                        or ""
-                    )
+                    uid = str(getattr(u, "user_id", None) or getattr(u, "id", None) or key)
+                    alias = str(getattr(u, "alias", None) or getattr(u, "username", None) or "")
                     first_name = str(getattr(u, "first_name", None) or "")
                     last_name = str(getattr(u, "last_name", None) or "")
                     nat = str(getattr(u, "nationality", None) or "")
 
-                if uid == str(requester_id) or uid in seen_player_ids:
+                if uid == str(requester_id) or uid in seen_player_ids or uid in blocked_by_me:
+                    continue
+                is_fr = uid in friend_ids
+                if only_friends and not is_fr:
                     continue
                 seen_player_ids.add(uid)
 
                 full_name = f"{first_name} {last_name}".strip()
                 display_title = alias or full_name or uid
-                if (
-                    _matches(uid)
-                    or _matches(alias)
-                    or _matches(full_name)
-                    or _matches(nat)
-                ):
+                if _matches(uid) or _matches(alias) or _matches(full_name) or _matches(nat):
                     items.append(
                         UniversalSearchResultItem(
                             category="player",
                             item_id=uid,
                             title=display_title,
                             subtitle=f"{full_name} · {nat}".strip(" ·"),
-                            is_friend=uid in friend_ids,
+                            is_friend=is_fr,
                         )
                     )
 
-        if scope in ("all", "cards"):
+        if not only_friends and scope in ("all", "cards"):
             for c in _DEFAULT_CATALOG_CARDS:
-                if _matches(c["title"]) or _matches(c["subtitle"]) or _matches(c["tcg"]):
+                if _matches_tcg(c["tcg"]) and (
+                    _matches(c["title"]) or _matches(c["subtitle"]) or _matches(c["tcg"])
+                ):
                     items.append(
                         UniversalSearchResultItem(
                             category="card",
@@ -280,9 +319,11 @@ class SocialPlatformService:
                         )
                     )
 
-        if scope in ("all", "expansions"):
+        if not only_friends and scope in ("all", "expansions"):
             for exp in _DEFAULT_EXPANSIONS:
-                if _matches(exp.name) or _matches(exp.expansion_code) or _matches(exp.tcg_id):
+                if _matches_tcg(exp.tcg_id) and (
+                    _matches(exp.name) or _matches(exp.expansion_code) or _matches(exp.tcg_id)
+                ):
                     items.append(
                         UniversalSearchResultItem(
                             category="expansion",
@@ -293,7 +334,7 @@ class SocialPlatformService:
                         )
                     )
 
-        if scope in ("all", "decks"):
+        if not only_friends and scope in ("all", "decks"):
             user_decks = self._decks.get(requester_id)
             if user_decks is None:
                 user_decks = [
@@ -306,7 +347,7 @@ class SocialPlatformService:
                     )
                 ]
             for d in user_decks:
-                if _matches(d.name) or _matches(d.tcg_id):
+                if _matches_tcg(d.tcg_id) and (_matches(d.name) or _matches(d.tcg_id)):
                     items.append(
                         UniversalSearchResultItem(
                             category="deck",
@@ -317,17 +358,42 @@ class SocialPlatformService:
                         )
                     )
 
+        if sort_by == "title":
+            items.sort(key=lambda r: r.title.lower())
+
         return UniversalSearchResponse(query=query, scope=scope, total=len(items), results=items)
+
+    # --- Notificaciones, preferencias y limpieza ---
+
+    def get_notification_preferences(self, user_id: str) -> dict:
+        prefs = self._notif_prefs.get(user_id)
+        if prefs is None:
+            prefs = {"muted_kinds": [], "notify_on_friend_online": False}
+        return prefs
+
+    def set_notification_preferences(
+        self, user_id: str, muted_kinds: list[NotificationKind], notify_on_friend_online: bool
+    ) -> dict:
+        prefs = {
+            "muted_kinds": list(dict.fromkeys(muted_kinds)),
+            "notify_on_friend_online": bool(notify_on_friend_online),
+        }
+        self._notif_prefs[user_id] = prefs
+        self._save_state()
+        return prefs
 
     def push_notification(
         self,
         *,
         recipient_user_id: str,
-        kind: Literal["friend_request", "duel_invite", "invite_declined", "chat_message", "system"],
+        kind: NotificationKind,
         title: str,
         message: str,
         reference_id: str | None = None,
-    ) -> NotificationItem:
+    ) -> NotificationItem | None:
+        prefs = self.get_notification_preferences(recipient_user_id)
+        if kind in prefs.get("muted_kinds", []):
+            return None
         notif = NotificationItem(
             notification_id=str(uuid4()),
             recipient_user_id=recipient_user_id,
@@ -365,6 +431,81 @@ class SocialPlatformService:
             self._save_state()
         return updated
 
+    def clear_read_notifications(self, user_id: str) -> int:
+        items = self._notifications.get(user_id, [])
+        remaining = [n for n in items if not n.read]
+        removed = len(items) - len(remaining)
+        if removed:
+            self._notifications[user_id] = remaining
+            self._save_state()
+        return removed
+
+    # --- Amigos, presencia, bloqueos e invitaciones ---
+
+    def is_blocked(self, user_a: str, user_b: str) -> bool:
+        return user_b in self._blocked.get(user_a, set()) or user_a in self._blocked.get(user_b, set())
+
+    def set_presence(self, user_id: str, presence: PresenceStatus, activity_note: str | None = None) -> dict:
+        self._presence[user_id] = (presence, activity_note)
+        if presence == "online":
+            for fid in sorted(self._friends.get(user_id, set())):
+                f_prefs = self.get_notification_preferences(fid)
+                if f_prefs.get("notify_on_friend_online"):
+                    self.push_notification(
+                        recipient_user_id=fid,
+                        kind="friend_online",
+                        title="Amigo en línea",
+                        message=f"Tu amigo {user_id} está en línea.",
+                        reference_id=user_id,
+                    )
+        self._save_state()
+        return {"user_id": user_id, "presence": presence, "activity_note": activity_note}
+
+    def get_presence(self, user_id: str) -> tuple[PresenceStatus, str | None]:
+        return self._presence.get(user_id, ("online", None))
+
+    def list_friends(self, user_id: str) -> list[FriendEntry]:
+        entries: list[FriendEntry] = []
+        for fid in sorted(self._friends.get(user_id, set())):
+            pres, note = self.get_presence(fid)
+            w, l, d = self.head_to_head_with(user_id, fid)
+            entries.append(
+                FriendEntry(
+                    user_id=fid,
+                    presence=pres,
+                    activity_note=note,
+                    head_to_head_wins=w,
+                    head_to_head_losses=l,
+                    head_to_head_draws=d,
+                )
+            )
+        return entries
+
+    def remove_friend(self, user_id: str, friend_user_id: str) -> bool:
+        existed = friend_user_id in self._friends.get(user_id, set())
+        self._friends.setdefault(user_id, set()).discard(friend_user_id)
+        self._friends.setdefault(friend_user_id, set()).discard(user_id)
+        if existed:
+            self._save_state()
+        return existed
+
+    def block_user(self, blocker_id: str, target_user_id: str) -> dict:
+        if blocker_id == target_user_id:
+            raise ValueError("No puedes bloquearte a ti mismo.")
+        self._blocked.setdefault(blocker_id, set()).add(target_user_id)
+        self._friends.setdefault(blocker_id, set()).discard(target_user_id)
+        self._friends.setdefault(target_user_id, set()).discard(blocker_id)
+        self._save_state()
+        return {"blocked_user_id": target_user_id, "blocked": True}
+
+    def unblock_user(self, blocker_id: str, target_user_id: str) -> dict:
+        self._blocked.setdefault(blocker_id, set()).discard(target_user_id)
+        self._save_state()
+        return {"blocked_user_id": target_user_id, "blocked": False}
+
+    def list_blocked_users(self, user_id: str) -> list[str]:
+        return sorted(self._blocked.get(user_id, set()))
+
     def send_friend_request(
         self,
         sender_id: str,
@@ -374,6 +515,8 @@ class SocialPlatformService:
     ) -> dict:
         if sender_id == target_user_id:
             raise ValueError("No puedes enviarte una solicitud de amistad a ti mismo.")
+        if self.is_blocked(sender_id, target_user_id):
+            raise PermissionError("No es posible enviar solicitudes entre usuarios bloqueados.")
         if self.are_friends(sender_id, target_user_id):
             raise ValueError("Ya son amigos.")
         for existing in self._friend_invites.values():
@@ -432,6 +575,8 @@ class SocialPlatformService:
     ) -> dict:
         if sender_id == target_user_id:
             raise ValueError("No puedes enviarte una invitación a duelo a ti mismo.")
+        if self.is_blocked(sender_id, target_user_id):
+            raise PermissionError("No es posible invitar a duelo a un usuario bloqueado.")
 
         invite_id = str(uuid4())
         inv = {
@@ -469,13 +614,86 @@ class SocialPlatformService:
         self._save_state()
         return inv
 
+    # --- Historial de duelos y enfrentamientos directos ---
+
+    def record_match(
+        self,
+        *,
+        user_id: str,
+        opponent_user_id: str,
+        tcg_id: str,
+        outcome: MatchOutcome,
+        deck_id: str | None = None,
+        duration_seconds: int = 0,
+    ) -> MatchRecordItem:
+        rec = MatchRecordItem(
+            match_id=str(uuid4()),
+            user_id=user_id,
+            opponent_user_id=opponent_user_id,
+            tcg_id=tcg_id.lower(),
+            outcome=outcome,
+            deck_id=deck_id,
+            duration_seconds=duration_seconds,
+            played_at=datetime.now(UTC),
+        )
+        self._matches.setdefault(user_id, []).insert(0, rec)
+        self._save_state()
+        return rec
+
+    def list_match_history(self, user_id: str, opponent_user_id: str | None = None) -> list[MatchRecordItem]:
+        items = self._matches.get(user_id, [])
+        if opponent_user_id:
+            items = [m for m in items if m.opponent_user_id == opponent_user_id]
+        return items
+
+    def head_to_head_with(self, user_id: str, opponent_user_id: str) -> tuple[int, int, int]:
+        items = self.list_match_history(user_id, opponent_user_id=opponent_user_id)
+        w = sum(1 for m in items if m.outcome == "win")
+        l = sum(1 for m in items if m.outcome == "loss")
+        d = sum(1 for m in items if m.outcome == "draw")
+        return w, l, d
+
+    # --- Vitrina de intercambio y wishlist entre amigos ---
+
+    def add_trade_wishlist_entry(
+        self,
+        *,
+        user_id: str,
+        kind: Literal["trade_binder", "wishlist"],
+        card_id: str,
+        card_name: str,
+        tcg_id: str,
+        notes: str | None = None,
+    ) -> TradeWishlistEntry:
+        entry = TradeWishlistEntry(
+            entry_id=str(uuid4()),
+            user_id=user_id,
+            kind=kind,
+            card_id=card_id,
+            card_name=card_name,
+            tcg_id=tcg_id.lower(),
+            notes=notes,
+        )
+        self._trade_wishlist.setdefault(user_id, []).append(entry)
+        self._save_state()
+        return entry
+
+    def get_friend_trade_wishlist(
+        self, requester_id: str, target_user_id: str
+    ) -> list[TradeWishlistEntry]:
+        if requester_id != target_user_id and not self.are_friends(requester_id, target_user_id):
+            raise PermissionError("Solo puedes ver la vitrina y lista de deseos de tus amigos.")
+        return self._trade_wishlist.get(target_user_id, [])
+
+    # --- Chat en tiempo real restringido a amigos ---
+
     def are_friends(self, user_a: str, user_b: str) -> bool:
         return user_b in self._friends.get(user_a, set())
 
     def send_friend_chat_message(
         self, sender_id: str, sender_alias: str, recipient_id: str, content: str
     ) -> ChatMessageItem:
-        if not self.are_friends(sender_id, recipient_id):
+        if not self.are_friends(sender_id, recipient_id) or self.is_blocked(sender_id, recipient_id):
             raise PermissionError("Solo puedes chatear en tiempo real con usuarios que sean tus amigos.")
         msg = ChatMessageItem(
             message_id=str(uuid4()),

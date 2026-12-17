@@ -16,6 +16,16 @@ from card_tcg_ia.ai.models import (
 from card_tcg_ia.ai.tcg_prompts import build_compact_board_digest
 
 
+def _serialize_narration_items(lines: list[Any]) -> list[Any]:
+    out: list[Any] = []
+    for item in lines:
+        if hasattr(item, "model_dump"):
+            out.append(item.model_dump(mode="json"))
+        else:
+            out.append(item)
+    return out
+
+
 class AssistDuelRequest(BaseModel):
     player_key: str | None = None
     opponent_key: str | None = None
@@ -73,7 +83,7 @@ def build_ai_router(
         state, narration = resolved
         return {
             "digest": build_compact_board_digest(state),
-            "recent_narration": narration[-8:],
+            "recent_narration": _serialize_narration_items(narration[-8:]),
             "heuristic_baseline": engine._extract_heuristic_baseline(
                 state, str(getattr(state, "active_player_id", "player_1"))
             ),
@@ -145,12 +155,16 @@ def build_ai_router(
         if resolved is None:
             raise HTTPException(status_code=404, detail=f"Duel '{game_id}' not found.")
         state, narration_lines = resolved
+        event_texts = [
+            getattr(line, "body", None) or getattr(line, "headline", None) or str(line)
+            for line in narration_lines
+        ]
         return engine.advise_on_state(
             state,
             player_key=req.player_key,
             opponent_key=req.opponent_key,
             mode=req.mode,
-            recent_events=narration_lines,
+            recent_events=event_texts,
             extra_question=req.extra_question,
             provider_override=req.provider_override,
             model_override=req.model_override,

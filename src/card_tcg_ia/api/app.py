@@ -3,15 +3,18 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from card_tcg_ia import __version__
-from card_tcg_ia.ai.narrator import AnimeNarrator
+from card_tcg_ia.ai.narrator import AnimeNarrator, NarrationLine
 from card_tcg_ia.ai.strategist import HeuristicStrategist
+from card_tcg_ia.api.ai_router import build_ai_router
+from card_tcg_ia.api.session_store import DuelSessionStore
 from card_tcg_ia.config import get_settings
 from card_tcg_ia.core.events import EventBus
+from card_tcg_ia.core.models import GameState
 from card_tcg_ia.main import (
     PLUGINS,
     _create_tcg_state,
@@ -22,23 +25,26 @@ from card_tcg_ia.plugins.magic.scryfall_client import ScryfallCatalogClient
 from card_tcg_ia.plugins.pokemon.catalog import PokemonCatalogClient
 from card_tcg_ia.plugins.ygoprodeck_client import YGOProDeckClient
 
-# ============================================================================
-# CORS (Frontend Web :3000 / Vite :5173) + Router Multi-IA & Agentes MCP
-# ============================================================================
-from fastapi.middleware.cors import CORSMiddleware
-from card_tcg_ia.api.ai_router import build_ai_router
-
 settings = get_settings()
+SESSION_STORE = DuelSessionStore(settings=settings)
 
 app = FastAPI(
     title="Card TCG IA — Multi-TCG API",
     version=__version__,
-    description="API REST para simulación de duelos, narración IA y sincronización de catálogos Multi-TCG.",
+    description=(
+        "API REST para simulación de duelos, persistencia PostgreSQL/Redis, "
+        "copiloto táctico Multi-IA/MCP y sincronización de catálogos Multi-TCG."
+    ),
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -56,12 +62,21 @@ class SyncCatalogRequest(BaseModel):
 _ACTIVE_SESSIONS: dict[str, dict[str, Any]] = {}
 
 
-def _check_Infrastructure() -> dict[str, str]:
+def _instantiate_plugin(entry: Any) -> Any:
+    """Soporta tanto entradas registradas como clase como instancias ya creadas (ej. PokemonTCGPlugin)."""
+    return entry() if callable(entry) else entry
+
+
+def _serialize_narration(lines: list[Any]) -> list[Any]:
+    return [line.model_dump(mode="json") if hasattr(line, "model_dump") else line for line in lines]
+
+
+def _check_infrastructure() -> dict[str, str]:
     status = {"postgres": "unconfigured", "redis": "unconfigured"}
     try:
         import psycopg
 
-        conn_str = settings.database_url.replace("postgresql+psycopg://", "postgresql://")
+        conn_str = SESSION_STORE.pg_dsn
         with psycopg.connect(conn_str, connect_timeout=2) as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT 1")
@@ -72,7 +87,7 @@ def _check_Infrastructure() -> dict[str, str]:
     try:
         import redis
 
-        client = redis.from_url(settings.redis_url, socket_connect_timeout=2)
+        client = redis.from_url(SESSION_STORE.settings.redis_url, socket_connect_timeout=2)
         if client.ping():
             status["redis"] = "connected"
     except Exception as exc:
@@ -81,31 +96,57 @@ def _check_Infrastructure() -> dict[str, str]:
     return status
 
 
-@app.get("/health")
-def health_check() -> dict[str, Any]:
-    return {
-        "status": "ok",
-        "version": __version__,
-        "environment": settings.app_env,
-        "supported_tcgs": [k for k in PLUGINS.keys() if k != "generic"],
-        "services": _check_Infrastructure(),
-    }
+def _persist_live_session(
+    session: dict[str, Any],
+    *,
+    winner_player_id: str | None = None,
+    victory_reason: str | None = None,
+) -> None:
+    narrator: AnimeNarrator = session["narrator"]
+    SESSION_STORE.save_duel(
+        tcg_id=str(session["tcg_id"]),
+        state=session["state"],
+        narration=_serialize_narration(list(narrator.history)),
+        winner_player_id=winner_player_id,
+        victory_reason=victory_reason,
+    )
 
 
-@app.post("/api/v1/duels")
-def create_duel(payload: CreateDuelRequest) -> dict[str, Any]:
-    tcg_id = payload.tcg_id.strip().lower()
-    plugin_cls = PLUGINS.get(tcg_id)
-    if plugin_cls is None:
-        raise HTTPException(status_code=400, detail=f"TCG '{tcg_id}' no soportado.")
+def _get_or_restore_session(game_id: str) -> dict[str, Any] | None:
+    """
+    Devuelve la sesión activa en proceso o la rehidrata transparentemente
+    desde Redis 7 / PostgreSQL 17 si el servidor fue reiniciado.
+    """
+    existing = _ACTIVE_SESSIONS.get(game_id)
+    if existing is not None:
+        return existing
+
+    envelope = SESSION_STORE.load_duel_envelope(game_id)
+    if envelope is None:
+        return None
+
+    tcg_id = str(envelope["tcg_id"]).strip().lower()
+    plugin_entry = PLUGINS.get(tcg_id)
+    if plugin_entry is None:
+        return None
 
     bus = EventBus()
     narrator = AnimeNarrator(event_bus=bus)
-    plugin = plugin_cls()
-    state = _create_tcg_state(tcg_id=tcg_id, plugin=plugin, event_bus=bus)
-    state.game_id = f"{tcg_id}-{uuid.uuid4().hex[:8]}"
+    saved_narration = list(envelope.get("narration_log") or [])
+    for item in saved_narration:
+        if isinstance(item, dict):
+            try:
+                narrator.history.append(NarrationLine.model_validate(item))
+            except Exception:
+                narrator.history.append(item)  # type: ignore[arg-type]
+        else:
+            narrator.history.append(item)  # type: ignore[arg-type]
 
-    _ACTIVE_SESSIONS[state.game_id] = {
+    plugin = _instantiate_plugin(plugin_entry)
+    state = GameState.model_validate(envelope["state_snapshot"])
+    state.game_id = game_id
+
+    restored = {
         "tcg_id": tcg_id,
         "plugin": plugin,
         "bus": bus,
@@ -113,6 +154,65 @@ def create_duel(payload: CreateDuelRequest) -> dict[str, Any]:
         "strategist": HeuristicStrategist(),
         "state": state,
     }
+    _ACTIVE_SESSIONS[game_id] = restored
+    return restored
+
+
+@app.get("/health")
+def health_check() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "version": __version__,
+        "environment": SESSION_STORE.settings.app_env,
+        "supported_tcgs": [k for k in PLUGINS.keys() if k != "generic"],
+        "services": _check_infrastructure(),
+    }
+
+
+@app.get("/api/v1/duels")
+def list_duels(
+    limit: int = Query(default=20, ge=1, le=100),
+    tcg_id: str | None = Query(default=None),
+) -> dict[str, Any]:
+    items = SESSION_STORE.list_recent_duels(limit=limit, tcg_id=tcg_id)
+    return {"count": len(items), "duels": items}
+
+
+@app.post("/api/v1/duels")
+def create_duel(payload: CreateDuelRequest) -> dict[str, Any]:
+    tcg_id = payload.tcg_id.strip().lower()
+    plugin_entry = PLUGINS.get(tcg_id)
+    if plugin_entry is None:
+        raise HTTPException(status_code=400, detail=f"TCG '{tcg_id}' no soportado.")
+
+    bus = EventBus()
+    narrator = AnimeNarrator(event_bus=bus)
+    plugin = _instantiate_plugin(plugin_entry)
+    state = _create_tcg_state(tcg_id=tcg_id, plugin=plugin, event_bus=bus)
+    state.game_id = f"{tcg_id}-{uuid.uuid4().hex[:8]}"
+
+    if not narrator.history:
+        narrator.history.append(
+            NarrationLine(
+                event_type="duel_initialized",
+                style="shonen_duel",
+                headline=f"¡DUELO DE {tcg_id.upper()} INICIADO!",
+                body=f"Comienza el turno {state.turn} en fase {state.phase}.",
+                tags=[tcg_id, "setup"],
+            )
+        )
+
+    session = {
+        "tcg_id": tcg_id,
+        "plugin": plugin,
+        "bus": bus,
+        "narrator": narrator,
+        "strategist": HeuristicStrategist(),
+        "state": state,
+    }
+    _ACTIVE_SESSIONS[state.game_id] = session
+    _persist_live_session(session)
+
     return {
         "game_id": state.game_id,
         "tcg_id": tcg_id,
@@ -120,13 +220,13 @@ def create_duel(payload: CreateDuelRequest) -> dict[str, Any]:
         "phase": state.phase,
         "active_player_id": state.active_player_id,
         "state": state.model_dump(),
-        "narration": narrator.history,
+        "narration": _serialize_narration(narrator.history),
     }
 
 
 @app.get("/api/v1/duels/{game_id}")
 def get_duel_state(game_id: str) -> dict[str, Any]:
-    session = _ACTIVE_SESSIONS.get(game_id)
+    session = _get_or_restore_session(game_id)
     if session is None:
         raise HTTPException(status_code=404, detail="Partida no encontrada.")
 
@@ -147,82 +247,92 @@ def get_duel_state(game_id: str) -> dict[str, Any]:
             "reason": getattr(suggestion, "reason", ""),
         },
         "state": state.model_dump(),
-        "narration": session["narrator"].history,
+        "narration": _serialize_narration(session["narrator"].history),
     }
 
 
 @app.post("/api/v1/duels/{game_id}/step")
 def advance_duel_step(game_id: str) -> dict[str, Any]:
-    session = _ACTIVE_SESSIONS.get(game_id)
+    session = _get_or_restore_session(game_id)
     if session is None:
         raise HTTPException(status_code=404, detail="Partida no encontrada.")
 
+    prev_len = len(session["narrator"].history)
     state = step_plugin_turn(session["plugin"], session["state"], event_bus=session["bus"])
+    session["state"] = state
+
+    if len(session["narrator"].history) == prev_len:
+        session["narrator"].history.append(
+            NarrationLine(
+                event_type="turn_advanced",
+                style="shonen_duel",
+                headline=f"Turno {state.turn} — {state.phase}",
+                body=f"Turno activo para {state.active_player_id}.",
+                tags=[str(session["tcg_id"]), "step"],
+            )
+        )
+
     winner, reason = evaluate_plugin_victory(session["plugin"], state)
+    winner_id = winner.player_id if winner else None
+    _persist_live_session(session, winner_player_id=winner_id, victory_reason=reason)
+
     return {
         "game_id": game_id,
         "turn": state.turn,
         "phase": state.phase,
         "active_player_id": state.active_player_id,
-        "winner": winner.player_id if winner else None,
+        "winner": winner_id,
         "victory_reason": reason,
-        "narration": session["narrator"].history,
+        "narration": _serialize_narration(session["narrator"].history),
     }
 
 
 @app.post("/api/v1/catalogs/{tcg_id}/sync")
 def sync_tcg_catalog(tcg_id: str, payload: SyncCatalogRequest) -> dict[str, Any]:
     key = tcg_id.strip().lower()
-    cache_root = settings.catalog_cache_dir
+    cache_root = SESSION_STORE.settings.catalog_cache_dir
 
     if key == "magic":
         client = ScryfallCatalogClient(
             cache_dir=cache_root / "magic",
-            ttl_seconds=settings.catalog_ttl_seconds,
+            ttl_seconds=SESSION_STORE.settings.catalog_ttl_seconds,
         )
-        return {"tcg_id": "magic", "summary": client.sync_latest(force_refresh=payload.force_refresh)}
+        return {
+            "tcg_id": "magic",
+            "summary": client.sync_latest(force_refresh=payload.force_refresh),
+        }
 
     if key == "duel_monsters":
         client = YGOProDeckClient(
             cache_dir=cache_root / "duel_monsters",
-            ttl_seconds=settings.catalog_ttl_seconds,
+            ttl_seconds=SESSION_STORE.settings.catalog_ttl_seconds,
         )
-        return {"tcg_id": "duel_monsters", "summary": client.sync_latest(force_refresh=payload.force_refresh)}
+        return {
+            "tcg_id": "duel_monsters",
+            "summary": client.sync_latest(force_refresh=payload.force_refresh),
+        }
 
     if key == "pokemon":
         client = PokemonCatalogClient(
             cache_dir=cache_root / "pokemon",
-            api_key=settings.pokemon_tcg_api_key,
-            ttl_seconds=settings.catalog_ttl_seconds,
+            api_key=SESSION_STORE.settings.pokemon_tcg_api_key,
+            ttl_seconds=SESSION_STORE.settings.catalog_ttl_seconds,
         )
-        return {"tcg_id": "pokemon", "summary": client.sync_latest(force_refresh=payload.force_refresh)}
+        return {
+            "tcg_id": "pokemon",
+            "summary": client.sync_latest(force_refresh=payload.force_refresh),
+        }
 
     raise HTTPException(status_code=400, detail=f"Catálogo para '{tcg_id}' no soportado.")
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-    ],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
-
-def _resolve_active_duel_for_ai(game_id: str):
-    session = _ACTIVE_SESSIONS.get(game_id)
+def _resolve_active_duel_for_ai(game_id: str) -> tuple[Any, list[Any]] | None:
+    session = _get_or_restore_session(game_id)
     if session is None:
         return None
-    if isinstance(session, dict):
-        state = session.get("state")
-        narration = list(session.get("narration") or session.get("narration_log") or [])
-        return (state, narration) if state is not None else None
-    state = getattr(session, "state", None)
-    narration = list(getattr(session, "narration", getattr(session, "narration_log", [])) or [])
+    state = session.get("state")
+    narrator = session.get("narrator")
+    narration = list(getattr(narrator, "history", []) or [])
     return (state, narration) if state is not None else None
 
 

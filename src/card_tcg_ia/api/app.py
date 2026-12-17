@@ -26,6 +26,8 @@ from card_tcg_ia.plugins.pokemon.catalog import PokemonCatalogClient
 from card_tcg_ia.plugins.ygoprodeck_client import YGOProDeckClient
 
 from card_tcg_ia.api.auth_router import router as auth_router
+from card_tcg_ia.api import social_router
+
 
 settings = get_settings()
 SESSION_STORE = DuelSessionStore(settings=settings)
@@ -337,6 +339,6 @@ def _resolve_active_duel_for_ai(game_id: str) -> tuple[Any, list[Any]] | None:
     narration = list(getattr(narrator, "history", []) or [])
     return (state, narration) if state is not None else None
 
-
 app.include_router(build_ai_router(session_resolver=_resolve_active_duel_for_ai))
 app.include_router(auth_router)
+app.include_router(social_router.router)

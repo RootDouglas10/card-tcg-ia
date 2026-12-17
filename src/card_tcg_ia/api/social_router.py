@@ -1,0 +1,223 @@
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, status
+from pydantic import BaseModel, Field
+
+from card_tcg_ia.api.auth_router import get_account_store, get_current_user
+from card_tcg_ia.auth.models import UserPublicProfile
+from card_tcg_ia.auth.store import UserAccountStore
+from card_tcg_ia.social.models import (
+    AvatarUpdateRequest,
+    ChatMessageItem,
+    ExtendedDashboardMetrics,
+    FavoriteCardRequest,
+    GlobalFavoriteOrMostUsedCard,
+    NotificationItem,
+    SearchScope,
+    UniversalSearchResponse,
+)
+from card_tcg_ia.social.service import SocialPlatformService
+
+router = APIRouter(prefix="/api/v1", tags=["Universal Search, Social, Chat & Notifications"])
+SOCIAL_SERVICE = SocialPlatformService()
+
+
+class InviteTargetRequest(BaseModel):
+    target_user_id: str = Field(min_length=1)
+    tcg_id: str = Field(default="duel_monsters")
+
+
+class InviteDecisionRequest(BaseModel):
+    accept: bool
+
+
+class ChatSendRequest(BaseModel):
+    recipient_user_id: str = Field(min_length=1)
+    content: str = Field(min_length=1, max_length=1000)
+
+
+def get_social_service() -> SocialPlatformService:
+    return SOCIAL_SERVICE
+
+
+@router.get("/auth/me/dashboard-extended", response_model=ExtendedDashboardMetrics)
+def get_extended_dashboard(
+    current_user: UserPublicProfile = Depends(get_current_user),
+    store: UserAccountStore = Depends(get_account_store),
+    social: SocialPlatformService = Depends(get_social_service),
+) -> ExtendedDashboardMetrics:
+    base = store.get_dashboard(current_user.user_id)
+    return social.build_extended_dashboard(
+        user_id=current_user.user_id,
+        preferred_tcgs=list(current_user.preferred_tcgs),
+        wins=base.total_wins,
+        losses=base.total_losses,
+        draws=base.total_draws,
+        store_card_stats=store._card_stats,
+    )
+
+
+@router.patch("/auth/me/avatar")
+def update_my_avatar(
+    payload: AvatarUpdateRequest,
+    current_user: UserPublicProfile = Depends(get_current_user),
+    social: SocialPlatformService = Depends(get_social_service),
+) -> dict[str, str]:
+    url = social.set_avatar(current_user.user_id, payload.avatar_url)
+    return {"avatar_url": url}
+
+
+@router.post("/auth/me/favorite-card", response_model=GlobalFavoriteOrMostUsedCard)
+def set_my_favorite_card(
+    payload: FavoriteCardRequest,
+    current_user: UserPublicProfile = Depends(get_current_user),
+    social: SocialPlatformService = Depends(get_social_service),
+) -> GlobalFavoriteOrMostUsedCard:
+    return social.set_explicit_favorite_card(
+        current_user.user_id,
+        payload.card_id,
+        payload.card_name,
+        payload.tcg_id,
+    )
+
+
+@router.get("/search", response_model=UniversalSearchResponse)
+def universal_search_endpoint(
+    q: str = Query(default=""),
+    scope: SearchScope = Query(default="all"),
+    current_user: UserPublicProfile = Depends(get_current_user),
+    store: UserAccountStore = Depends(get_account_store),
+    social: SocialPlatformService = Depends(get_social_service),
+) -> UniversalSearchResponse:
+    return social.universal_search(
+        requester_id=current_user.user_id,
+        query=q,
+        scope=scope,
+        users_by_id=store._users,
+    )
+
+
+@router.post("/social/friends/requests")
+def create_friend_request(
+    payload: InviteTargetRequest,
+    current_user: UserPublicProfile = Depends(get_current_user),
+    social: SocialPlatformService = Depends(get_social_service),
+) -> dict:
+    return social.send_friend_request(current_user.user_id, payload.target_user_id, current_user.alias)
+
+
+@router.post("/social/friends/requests/{invite_id}/respond")
+def respond_friend_request(
+    invite_id: str,
+    payload: InviteDecisionRequest,
+    current_user: UserPublicProfile = Depends(get_current_user),
+    social: SocialPlatformService = Depends(get_social_service),
+) -> dict:
+    try:
+        return social.respond_friend_invite(invite_id, current_user.user_id, payload.accept, current_user.alias)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@router.post("/social/duels/invites")
+def create_duel_invite(
+    payload: InviteTargetRequest,
+    current_user: UserPublicProfile = Depends(get_current_user),
+    social: SocialPlatformService = Depends(get_social_service),
+) -> dict:
+    return social.send_duel_invite(
+        current_user.user_id, payload.target_user_id, payload.tcg_id, current_user.alias
+    )
+
+
+@router.post("/social/duels/invites/{invite_id}/respond")
+def respond_duel_invite(
+    invite_id: str,
+    payload: InviteDecisionRequest,
+    current_user: UserPublicProfile = Depends(get_current_user),
+    social: SocialPlatformService = Depends(get_social_service),
+) -> dict:
+    try:
+        return social.respond_duel_invite(invite_id, current_user.user_id, payload.accept, current_user.alias)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@router.post("/social/chat/messages", response_model=ChatMessageItem)
+def send_chat_message(
+    payload: ChatSendRequest,
+    current_user: UserPublicProfile = Depends(get_current_user),
+    social: SocialPlatformService = Depends(get_social_service),
+) -> ChatMessageItem:
+    try:
+        return social.send_friend_chat_message(
+            current_user.user_id, current_user.alias, payload.recipient_user_id, payload.content
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+
+
+@router.get("/social/chat/{friend_user_id}", response_model=list[ChatMessageItem])
+def get_friend_chat_history(
+    friend_user_id: str,
+    current_user: UserPublicProfile = Depends(get_current_user),
+    social: SocialPlatformService = Depends(get_social_service),
+) -> list[ChatMessageItem]:
+    if not social.are_friends(current_user.user_id, friend_user_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="El chat solo está habilitado entre amigos.",
+        )
+    return social.list_chat_with_friend(current_user.user_id, friend_user_id)
+
+
+@router.websocket("/ws/social/chat/{user_id}/{friend_id}")
+async def friend_chat_websocket(
+    websocket: WebSocket,
+    user_id: str,
+    friend_id: str,
+) -> None:
+    if not SOCIAL_SERVICE.are_friends(user_id, friend_id):
+        await websocket.close(code=4403)
+        return
+    await websocket.accept()
+    try:
+        while True:
+            raw_text = await websocket.receive_text()
+            if not SOCIAL_SERVICE.are_friends(user_id, friend_id):
+                await websocket.send_json({"error": "Solo puedes chatear con amigos."})
+                break
+            msg = SOCIAL_SERVICE.send_friend_chat_message(user_id, user_id, friend_id, raw_text)
+            await websocket.send_json(msg.model_dump(mode="json"))
+    except WebSocketDisconnect:
+        return
+
+
+@router.get("/notifications")
+def list_my_notifications(
+    current_user: UserPublicProfile = Depends(get_current_user),
+    social: SocialPlatformService = Depends(get_social_service),
+) -> dict:
+    unread_count, items = social.list_notifications(current_user.user_id)
+    return {"unread_count": unread_count, "items": [i.model_dump(mode="json") for i in items]}
+
+
+@router.post("/notifications/{notification_id}/read")
+def mark_single_notification_read(
+    notification_id: str,
+    current_user: UserPublicProfile = Depends(get_current_user),
+    social: SocialPlatformService = Depends(get_social_service),
+) -> dict[str, bool]:
+    ok = social.mark_notification_read(current_user.user_id, notification_id)
+    if not ok:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Notificación no encontrada.")
+    return {"read": True}
+
+
+@router.post("/notifications/read-all")
+def mark_all_notifications_read_endpoint(
+    current_user: UserPublicProfile = Depends(get_current_user),
+    social: SocialPlatformService = Depends(get_social_service),
+) -> dict[str, int]:
+    marked = social.mark_all_notifications_read(current_user.user_id)
+    return {"marked_read": marked}

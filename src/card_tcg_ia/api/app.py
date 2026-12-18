@@ -8,10 +8,27 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from card_tcg_ia import __version__
+from card_tcg_ia.ai.assist_context import build_assist_payload
 from card_tcg_ia.ai.narrator import AnimeNarrator, NarrationLine
 from card_tcg_ia.ai.strategist import HeuristicStrategist
+from card_tcg_ia.api import (
+    magic_economy_router,
+    magic_matchmaking_router,
+    magic_progression_router,
+    pokemon_economy_router,
+    pokemon_matchmaking_router,
+    pokemon_progression_router,
+    social_router,
+    worlds_router,
+    ygo_economy_router,
+    ygo_matchmaking_router,
+    ygo_progression_router,
+)
 from card_tcg_ia.api.ai_router import build_ai_router
+from card_tcg_ia.api.auth_router import router as auth_router
 from card_tcg_ia.api.session_store import DuelSessionStore
+from card_tcg_ia.catalogs.redis_cache import invalidate_tcg_catalog_cache
+from card_tcg_ia.catalogs.sync_pipeline import AutoCatalogSyncPipeline, CatalogSnapshot
 from card_tcg_ia.config import get_settings
 from card_tcg_ia.core.events import EventBus
 from card_tcg_ia.core.models import GameState
@@ -24,23 +41,12 @@ from card_tcg_ia.main import (
 from card_tcg_ia.plugins.magic.scryfall_client import ScryfallCatalogClient
 from card_tcg_ia.plugins.pokemon.catalog import PokemonCatalogClient
 from card_tcg_ia.plugins.ygoprodeck_client import YGOProDeckClient
-
-from card_tcg_ia.api.auth_router import router as auth_router
-from card_tcg_ia.api import social_router
-from card_tcg_ia.api import ygo_progression_router
-from card_tcg_ia.api import ygo_matchmaking_router
-from card_tcg_ia.api import ygo_economy_router
-from card_tcg_ia.api import pokemon_progression_router
-from card_tcg_ia.api import pokemon_matchmaking_router
-from card_tcg_ia.api import pokemon_economy_router
-from card_tcg_ia.api import magic_progression_router
-from card_tcg_ia.api import magic_matchmaking_router
-from card_tcg_ia.api import magic_economy_router
-from card_tcg_ia.api import worlds_router
-
+from card_tcg_ia.progression.postgres_world_repository import PostgresWorldRepository
 
 settings = get_settings()
 SESSION_STORE = DuelSessionStore(settings=settings)
+WORLD_REPO = PostgresWorldRepository(dsn=SESSION_STORE.pg_dsn)
+CATALOG_SYNC_PIPELINE = AutoCatalogSyncPipeline(cache_invalidator=invalidate_tcg_catalog_cache)
 
 app = FastAPI(
     title="Card TCG IA — Multi-TCG API",
@@ -71,6 +77,10 @@ class CreateDuelRequest(BaseModel):
 
 class SyncCatalogRequest(BaseModel):
     force_refresh: bool = True
+    source_version: str = Field(default="latest", max_length=64)
+    sets: list[dict[str, Any]] = Field(default_factory=list)
+    cards: list[dict[str, Any]] = Field(default_factory=list)
+    legality_rules: list[dict[str, Any]] = Field(default_factory=list)
 
 
 _ACTIVE_SESSIONS: dict[str, dict[str, Any]] = {}
@@ -170,6 +180,25 @@ def _get_or_restore_session(game_id: str) -> dict[str, Any] | None:
     }
     _ACTIVE_SESSIONS[game_id] = restored
     return restored
+
+
+def build_duel_ai_directive(
+    game_id: str,
+    *,
+    provider_name: str = "byok-generic",
+    user_question: str = "",
+    format_id: str | None = None,
+    legality_overrides: list[str] | None = None,
+) -> dict[str, Any]:
+    session = _get_or_restore_session(game_id)
+    tcg_id = str(session["tcg_id"]) if session is not None else "duel_monsters"
+    return build_assist_payload(
+        tcg_id=tcg_id,
+        format_id=format_id,
+        provider_name=provider_name,
+        user_question=user_question,
+        legality_overrides=legality_overrides,
+    )
 
 
 @app.get("/health")
@@ -311,33 +340,39 @@ def sync_tcg_catalog(tcg_id: str, payload: SyncCatalogRequest) -> dict[str, Any]
             cache_dir=cache_root / "magic",
             ttl_seconds=SESSION_STORE.settings.catalog_ttl_seconds,
         )
-        return {
-            "tcg_id": "magic",
-            "summary": client.sync_latest(force_refresh=payload.force_refresh),
-        }
-
-    if key == "duel_monsters":
+        summary = client.sync_latest(force_refresh=payload.force_refresh)
+    elif key == "duel_monsters":
         client = YGOProDeckClient(
             cache_dir=cache_root / "duel_monsters",
             ttl_seconds=SESSION_STORE.settings.catalog_ttl_seconds,
         )
-        return {
-            "tcg_id": "duel_monsters",
-            "summary": client.sync_latest(force_refresh=payload.force_refresh),
-        }
-
-    if key == "pokemon":
+        summary = client.sync_latest(force_refresh=payload.force_refresh)
+    elif key == "pokemon":
         client = PokemonCatalogClient(
             cache_dir=cache_root / "pokemon",
             api_key=SESSION_STORE.settings.pokemon_tcg_api_key,
             ttl_seconds=SESSION_STORE.settings.catalog_ttl_seconds,
         )
-        return {
-            "tcg_id": "pokemon",
-            "summary": client.sync_latest(force_refresh=payload.force_refresh),
-        }
+        summary = client.sync_latest(force_refresh=payload.force_refresh)
+    else:
+        raise HTTPException(status_code=400, detail=f"Catálogo para '{tcg_id}' no soportado.")
 
-    raise HTTPException(status_code=400, detail=f"Catálogo para '{tcg_id}' no soportado.")
+    snapshot = CatalogSnapshot(
+        tcg_id=key,  # type: ignore[arg-type]
+        source_name="catalog_sync_endpoint",
+        source_version=payload.source_version,
+        sets=payload.sets,
+        cards=payload.cards,
+        legality_rules=payload.legality_rules,
+    )
+    pipeline_run = CATALOG_SYNC_PIPELINE.sync_snapshot(snapshot)
+    WORLD_REPO.record_sync_run(pipeline_run)
+
+    return {
+        "tcg_id": key,
+        "summary": summary,
+        "pipeline_run": pipeline_run,
+    }
 
 
 def _resolve_active_duel_for_ai(game_id: str) -> tuple[Any, list[Any]] | None:
@@ -348,6 +383,7 @@ def _resolve_active_duel_for_ai(game_id: str) -> tuple[Any, list[Any]] | None:
     narrator = session.get("narrator")
     narration = list(getattr(narrator, "history", []) or [])
     return (state, narration) if state is not None else None
+
 
 app.include_router(build_ai_router(session_resolver=_resolve_active_duel_for_ai))
 app.include_router(auth_router)

@@ -26,6 +26,8 @@ from card_tcg_ia.social.models import (
 )
 
 DEFAULT_AVATAR_URL = "/static/avatars/default-duelist.svg"
+SUPPORTED_WORLDS: tuple[str, ...] = ("duel_monsters", "pokemon", "magic")
+DEFAULT_WORLD_ID = "duel_monsters"
 
 _DEFAULT_CATALOG_CARDS: list[dict[str, str]] = [
     {"id": "dm-dark-magician", "title": "Dark Magician", "subtitle": "Spellcaster · ATK 2500 / DEF 2100", "tcg": "duel_monsters"},
@@ -49,6 +51,7 @@ class SocialPlatformService:
     def __init__(self, state_file_path: str | Path | None = None) -> None:
         self._state_path = Path(state_file_path) if state_file_path else None
         self._avatars: dict[str, str] = {}
+        self._active_worlds: dict[str, str] = {}
         self._explicit_favorites: dict[str, GlobalFavoriteOrMostUsedCard] = {}
         self._decks: dict[str, list[DeckOverviewItem]] = {}
         self._expansions: dict[str, list[ExpansionSummaryItem]] = {}
@@ -71,6 +74,7 @@ class SocialPlatformService:
         self._state_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "avatars": self._avatars,
+            "active_worlds": self._active_worlds,
             "explicit_favorites": {k: v.model_dump(mode="json") for k, v in self._explicit_favorites.items()},
             "decks": {k: [d.model_dump(mode="json") for d in v] for k, v in self._decks.items()},
             "expansions": {k: [e.model_dump(mode="json") for e in v] for k, v in self._expansions.items()},
@@ -96,6 +100,10 @@ class SocialPlatformService:
             return
         raw = json.loads(self._state_path.read_text(encoding="utf-8"))
         self._avatars = dict(raw.get("avatars", {}))
+        self._active_worlds = {
+            k: (v if v in SUPPORTED_WORLDS else DEFAULT_WORLD_ID)
+            for k, v in raw.get("active_worlds", {}).items()
+        }
         self._explicit_favorites = {
             k: GlobalFavoriteOrMostUsedCard.model_validate(v)
             for k, v in raw.get("explicit_favorites", {}).items()
@@ -132,6 +140,27 @@ class SocialPlatformService:
             for k, v in raw.get("trade_wishlist", {}).items()
         }
 
+    # --- Mundo activo multi-TCG ---
+
+    def get_or_create_profile(self, user_id: str) -> dict:
+        active_tcg = self._active_worlds.get(user_id)
+        if active_tcg not in SUPPORTED_WORLDS:
+            active_tcg = DEFAULT_WORLD_ID
+            self._active_worlds[user_id] = active_tcg
+            self._save_state()
+        return {"user_id": user_id, "active_tcg": active_tcg}
+
+    def set_active_world(self, user_id: str, tcg_id: str) -> dict:
+        normalized = tcg_id.strip().lower()
+        if normalized not in SUPPORTED_WORLDS:
+            raise ValueError(f"Mundo TCG no soportado: {tcg_id}")
+        self._active_worlds[user_id] = normalized
+        self._save_state()
+        return {"user_id": user_id, "active_tcg": normalized}
+
+    def get_active_world(self, user_id: str) -> str:
+        return self.get_or_create_profile(user_id)["active_tcg"]
+
     # --- Dashboard y carta favorita global ---
 
     def get_avatar(self, user_id: str) -> str:
@@ -159,7 +188,7 @@ class SocialPlatformService:
     def ensure_starter_collections(self, user_id: str, preferred_tcgs: list[str]) -> None:
         changed = False
         if user_id not in self._decks:
-            tcgs = preferred_tcgs or ["duel_monsters"]
+            tcgs = preferred_tcgs or [DEFAULT_WORLD_ID]
             self._decks[user_id] = [
                 DeckOverviewItem(
                     deck_id=f"deck-{idx+1}",
@@ -341,7 +370,7 @@ class SocialPlatformService:
                     DeckOverviewItem(
                         deck_id="deck-1",
                         name="Mazo Inicial Duel Monsters",
-                        tcg_id="duel_monsters",
+                        tcg_id=DEFAULT_WORLD_ID,
                         card_count=40,
                         expansion_codes=["LOB"],
                     )
@@ -459,7 +488,12 @@ class SocialPlatformService:
                         reference_id=user_id,
                     )
         self._save_state()
-        return {"user_id": user_id, "presence": presence, "activity_note": activity_note}
+        return {
+            "user_id": user_id,
+            "presence": presence,
+            "activity_note": activity_note,
+            "active_tcg": self.get_active_world(user_id),
+        }
 
     def get_presence(self, user_id: str) -> tuple[PresenceStatus, str | None]:
         return self._presence.get(user_id, ("online", None))
@@ -720,14 +754,3 @@ class SocialPlatformService:
             if (m.sender_user_id == user_a and m.recipient_user_id == user_b)
             or (m.sender_user_id == user_b and m.recipient_user_id == user_a)
         ]
-
-    def get_or_create_profile(self, user_id: str) -> dict:
-        profiles = getattr(self, "_profiles", None)
-        if isinstance(profiles, dict):
-            return profiles.setdefault(user_id, {"active_tcg": "duel_monsters"})
-        return {"active_tcg": "duel_monsters"}
-
-    def set_active_world(self, user_id: str, tcg_id: str) -> dict:
-        profile = self.get_or_create_profile(user_id)
-        profile["active_tcg"] = tcg_id
-        return profile

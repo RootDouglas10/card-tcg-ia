@@ -30,6 +30,9 @@ from card_tcg_ia.api import social_router
 from card_tcg_ia.api import ygo_progression_router
 from card_tcg_ia.api import ygo_matchmaking_router
 from card_tcg_ia.api import ygo_economy_router
+from card_tcg_ia.api import pokemon_progression_router
+from card_tcg_ia.api import pokemon_matchmaking_router
+from card_tcg_ia.api import pokemon_economy_router
 
 
 settings = get_settings()
@@ -348,3 +351,6 @@ app.include_router(social_router.router)
 app.include_router(ygo_progression_router.router)
 app.include_router(ygo_matchmaking_router.router)
 app.include_router(ygo_economy_router.router)
+app.include_router(pokemon_progression_router.router)
+app.include_router(pokemon_matchmaking_router.router)
+app.include_router(pokemon_economy_router.router)

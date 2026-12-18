@@ -1,0 +1,1 @@
+"""Módulo de progresión online por TCG (Fase 1: Yu-Gi-Oh! Duel Monsters)."""

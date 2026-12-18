@@ -27,6 +27,9 @@ from card_tcg_ia.plugins.ygoprodeck_client import YGOProDeckClient
 
 from card_tcg_ia.api.auth_router import router as auth_router
 from card_tcg_ia.api import social_router
+from card_tcg_ia.api import ygo_progression_router
+from card_tcg_ia.api import ygo_matchmaking_router
+from card_tcg_ia.api import ygo_economy_router
 
 
 settings = get_settings()
@@ -342,3 +345,6 @@ def _resolve_active_duel_for_ai(game_id: str) -> tuple[Any, list[Any]] | None:
 app.include_router(build_ai_router(session_resolver=_resolve_active_duel_for_ai))
 app.include_router(auth_router)
 app.include_router(social_router.router)
+app.include_router(ygo_progression_router.router)
+app.include_router(ygo_matchmaking_router.router)
+app.include_router(ygo_economy_router.router)

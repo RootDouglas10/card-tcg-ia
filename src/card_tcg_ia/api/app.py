@@ -1,5 +1,6 @@
 ﻿from __future__ import annotations
 
+import copy
 import uuid
 from typing import Any
 
@@ -14,6 +15,10 @@ from card_tcg_ia.ai.strategist import HeuristicStrategist
 from card_tcg_ia.api import social_router, worlds_router
 from card_tcg_ia.api.ai_router import build_ai_router
 from card_tcg_ia.api.auth_router import router as auth_router
+from card_tcg_ia.api.deck_lab_router import build_deck_lab_router
+from card_tcg_ia.api.draft_router import build_draft_router
+from card_tcg_ia.api.p2p_exchange_router import build_p2p_exchange_router
+from card_tcg_ia.api.replays_router import build_replays_router
 from card_tcg_ia.api.routers.magic import (
     magic_economy_router,
     magic_matchmaking_router,
@@ -35,20 +40,34 @@ from card_tcg_ia.catalogs.sync_pipeline import AutoCatalogSyncPipeline, CatalogS
 from card_tcg_ia.config import get_settings
 from card_tcg_ia.core.events import EventBus
 from card_tcg_ia.core.models import GameState
+from card_tcg_ia.core.replays import ReplaySnapshotStore, TurnSnapshotRecord
 from card_tcg_ia.main import (
     PLUGINS,
     _create_tcg_state,
     evaluate_plugin_victory,
     step_plugin_turn,
 )
+from card_tcg_ia.plugins.duel_monsters.ygoprodeck_client import YGOProDeckClient
 from card_tcg_ia.plugins.magic.scryfall_client import ScryfallCatalogClient
 from card_tcg_ia.plugins.pokemon.catalog import PokemonCatalogClient
-from card_tcg_ia.plugins.duel_monsters.ygoprodeck_client import YGOProDeckClient
+from card_tcg_ia.progression.deck_lab import DeckLaboratoryService
+from card_tcg_ia.progression.draft_service import DraftAndFormatService
 from card_tcg_ia.progression.postgres_world_repository import PostgresWorldRepository
+from card_tcg_ia.social.p2p_exchange import P2PExchangeService
+from card_tcg_ia.api.tournaments_router import build_tournaments_router
+from card_tcg_ia.progression.tournaments_service import SwissTournamentAndGuildService
 
 settings = get_settings()
 SESSION_STORE = DuelSessionStore(settings=settings)
 WORLD_REPO = PostgresWorldRepository(dsn=SESSION_STORE.pg_dsn)
+REPLAY_STORE = ReplaySnapshotStore(dsn=SESSION_STORE.pg_dsn)
+DRAFT_SERVICE = DraftAndFormatService(dsn=SESSION_STORE.pg_dsn)
+P2P_EXCHANGE_SERVICE = P2PExchangeService(dsn=SESSION_STORE.pg_dsn)
+DECK_LAB_SERVICE = DeckLaboratoryService(redis_url=SESSION_STORE.settings.redis_url)
+TOURNAMENTS_SERVICE = SwissTournamentAndGuildService(
+    dsn=SESSION_STORE.pg_dsn,
+    world_repo=WORLD_REPO,
+)
 CATALOG_SYNC_PIPELINE = AutoCatalogSyncPipeline(cache_invalidator=invalidate_tcg_catalog_cache)
 
 app = FastAPI(
@@ -185,6 +204,93 @@ def _get_or_restore_session(game_id: str) -> dict[str, Any] | None:
     return restored
 
 
+def _ensure_session_with_initial_snapshot(game_id: str) -> dict[str, Any] | None:
+    session = _get_or_restore_session(game_id)
+    if session is not None and not REPLAY_STORE.list_timeline(game_id):
+        REPLAY_STORE.record_snapshot(
+            game_id=game_id,
+            tcg_id=str(session["tcg_id"]),
+            state=session["state"],
+            narration=_serialize_narration(list(session["narrator"].history)),
+            step_index=0,
+        )
+    return session
+
+
+def _spawn_what_if_branch_session(
+    snapshot: TurnSnapshotRecord,
+    label: str,
+    created_by: str | None = None,
+) -> dict[str, Any]:
+    tcg_id = snapshot.tcg_id.strip().lower()
+    plugin_entry = PLUGINS.get(tcg_id)
+    if plugin_entry is None:
+        raise HTTPException(status_code=400, detail=f"TCG '{tcg_id}' no soportado.")
+
+    branch_game_id = f"{tcg_id}-whatif-{uuid.uuid4().hex[:8]}"
+    cloned_state = GameState.model_validate(copy.deepcopy(snapshot.state_snapshot))
+    cloned_state.game_id = branch_game_id
+
+    bus = EventBus()
+    narrator = AnimeNarrator(event_bus=bus)
+    for item in snapshot.narration_snapshot:
+        if isinstance(item, dict):
+            try:
+                narrator.history.append(NarrationLine.model_validate(item))
+            except Exception:
+                narrator.history.append(item)  # type: ignore[arg-type]
+        else:
+            narrator.history.append(item)  # type: ignore[arg-type]
+
+    narrator.history.append(
+        NarrationLine(
+            event_type="what_if_branched",
+            style="shonen_duel",
+            headline=f"¡LÍNEA WHAT-IF: {label.upper()}!",
+            body=(
+                f"Rebobinado desde {snapshot.game_id} (paso {snapshot.step_index}, "
+                f"turno {snapshot.turn_number}, fase {snapshot.phase})."
+            ),
+            tags=[tcg_id, "what_if", "replay"],
+        )
+    )
+
+    session = {
+        "tcg_id": tcg_id,
+        "plugin": _instantiate_plugin(plugin_entry),
+        "bus": bus,
+        "narrator": narrator,
+        "strategist": HeuristicStrategist(),
+        "state": cloned_state,
+    }
+    _ACTIVE_SESSIONS[branch_game_id] = session
+    _persist_live_session(session)
+
+    serialized_narration = _serialize_narration(list(narrator.history))
+    REPLAY_STORE.record_snapshot(
+        game_id=branch_game_id,
+        tcg_id=tcg_id,
+        state=cloned_state,
+        narration=serialized_narration,
+        step_index=0,
+        parent_game_id=snapshot.game_id,
+        branched_from_step=snapshot.step_index,
+    )
+
+    return {
+        "branch_game_id": branch_game_id,
+        "duel_payload": {
+            "game_id": branch_game_id,
+            "tcg_id": tcg_id,
+            "turn": cloned_state.turn,
+            "phase": cloned_state.phase,
+            "active_player_id": cloned_state.active_player_id,
+            "state": cloned_state.model_dump(),
+            "narration": serialized_narration,
+        },
+    }
+
+
 def build_duel_ai_directive(
     game_id: str,
     *,
@@ -259,6 +365,15 @@ def create_duel(payload: CreateDuelRequest) -> dict[str, Any]:
     _ACTIVE_SESSIONS[state.game_id] = session
     _persist_live_session(session)
 
+    serialized_narration = _serialize_narration(narrator.history)
+    REPLAY_STORE.record_snapshot(
+        game_id=state.game_id,
+        tcg_id=tcg_id,
+        state=state,
+        narration=serialized_narration,
+        step_index=0,
+    )
+
     return {
         "game_id": state.game_id,
         "tcg_id": tcg_id,
@@ -266,7 +381,7 @@ def create_duel(payload: CreateDuelRequest) -> dict[str, Any]:
         "phase": state.phase,
         "active_player_id": state.active_player_id,
         "state": state.model_dump(),
-        "narration": _serialize_narration(narrator.history),
+        "narration": serialized_narration,
     }
 
 
@@ -303,6 +418,15 @@ def advance_duel_step(game_id: str) -> dict[str, Any]:
     if session is None:
         raise HTTPException(status_code=404, detail="Partida no encontrada.")
 
+    if not REPLAY_STORE.list_timeline(game_id):
+        REPLAY_STORE.record_snapshot(
+            game_id=game_id,
+            tcg_id=str(session["tcg_id"]),
+            state=session["state"],
+            narration=_serialize_narration(session["narrator"].history),
+            step_index=0,
+        )
+
     prev_len = len(session["narrator"].history)
     state = step_plugin_turn(session["plugin"], session["state"], event_bus=session["bus"])
     session["state"] = state
@@ -322,6 +446,14 @@ def advance_duel_step(game_id: str) -> dict[str, Any]:
     winner_id = winner.player_id if winner else None
     _persist_live_session(session, winner_player_id=winner_id, victory_reason=reason)
 
+    serialized_narration = _serialize_narration(session["narrator"].history)
+    REPLAY_STORE.record_snapshot(
+        game_id=game_id,
+        tcg_id=str(session["tcg_id"]),
+        state=state,
+        narration=serialized_narration,
+    )
+
     return {
         "game_id": game_id,
         "turn": state.turn,
@@ -329,7 +461,7 @@ def advance_duel_step(game_id: str) -> dict[str, Any]:
         "active_player_id": state.active_player_id,
         "winner": winner_id,
         "victory_reason": reason,
-        "narration": _serialize_narration(session["narrator"].history),
+        "narration": serialized_narration,
     }
 
 
@@ -401,3 +533,26 @@ app.include_router(magic_progression_router.router)
 app.include_router(magic_matchmaking_router.router)
 app.include_router(magic_economy_router.router)
 app.include_router(worlds_router.router)
+app.include_router(
+    build_replays_router(
+        replay_store=REPLAY_STORE,
+        session_ensurer=_ensure_session_with_initial_snapshot,
+        branch_spawner=_spawn_what_if_branch_session,
+        ai_directive_builder=lambda gid, q: build_duel_ai_directive(gid, user_question=q),
+    )
+)
+app.include_router(build_draft_router(DRAFT_SERVICE))
+app.include_router(build_p2p_exchange_router(P2P_EXCHANGE_SERVICE))
+app.include_router(
+    build_deck_lab_router(
+        DECK_LAB_SERVICE,
+        ai_advisor=lambda tcg_id, q: build_assist_payload(
+            tcg_id=tcg_id,
+            format_id=None,
+            provider_name="byok-generic",
+            user_question=q,
+            legality_overrides=None,
+        ),        
+    )
+)
+app.include_router(build_tournaments_router(TOURNAMENTS_SERVICE))

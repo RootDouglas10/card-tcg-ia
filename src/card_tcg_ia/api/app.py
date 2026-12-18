@@ -36,6 +36,7 @@ from card_tcg_ia.api import pokemon_economy_router
 from card_tcg_ia.api import magic_progression_router
 from card_tcg_ia.api import magic_matchmaking_router
 from card_tcg_ia.api import magic_economy_router
+from card_tcg_ia.api import worlds_router
 
 
 settings = get_settings()
@@ -360,3 +361,4 @@ app.include_router(pokemon_economy_router.router)
 app.include_router(magic_progression_router.router)
 app.include_router(magic_matchmaking_router.router)
 app.include_router(magic_economy_router.router)
+app.include_router(worlds_router.router)

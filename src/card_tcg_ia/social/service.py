@@ -720,3 +720,14 @@ class SocialPlatformService:
             if (m.sender_user_id == user_a and m.recipient_user_id == user_b)
             or (m.sender_user_id == user_b and m.recipient_user_id == user_a)
         ]
+
+    def get_or_create_profile(self, user_id: str) -> dict:
+        profiles = getattr(self, "_profiles", None)
+        if isinstance(profiles, dict):
+            return profiles.setdefault(user_id, {"active_tcg": "duel_monsters"})
+        return {"active_tcg": "duel_monsters"}
+
+    def set_active_world(self, user_id: str, tcg_id: str) -> dict:
+        profile = self.get_or_create_profile(user_id)
+        profile["active_tcg"] = tcg_id
+        return profile

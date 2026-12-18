@@ -234,3 +234,10 @@ CREATE TABLE IF NOT EXISTS user_card_usage_stats (
     last_played_at TIMESTAMPTZ NULL,
     PRIMARY KEY (user_id, tcg_id, card_id)
 );
+
+CREATE TABLE IF NOT EXISTS duel_sessions (
+    game_id VARCHAR(80) PRIMARY KEY,
+    tcg_id VARCHAR(32) NOT NULL CHECK (tcg_id IN ('duel_monsters', 'pokemon', 'magic')),
+    payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

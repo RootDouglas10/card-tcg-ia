@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import uuid
 from typing import Any
@@ -11,21 +11,24 @@ from card_tcg_ia import __version__
 from card_tcg_ia.ai.assist_context import build_assist_payload
 from card_tcg_ia.ai.narrator import AnimeNarrator, NarrationLine
 from card_tcg_ia.ai.strategist import HeuristicStrategist
-from card_tcg_ia.api import (
+from card_tcg_ia.api import social_router, worlds_router
+from card_tcg_ia.api.ai_router import build_ai_router
+from card_tcg_ia.api.auth_router import router as auth_router
+from card_tcg_ia.api.routers.magic import (
     magic_economy_router,
     magic_matchmaking_router,
     magic_progression_router,
+)
+from card_tcg_ia.api.routers.pokemon import (
     pokemon_economy_router,
     pokemon_matchmaking_router,
     pokemon_progression_router,
-    social_router,
-    worlds_router,
+)
+from card_tcg_ia.api.routers.ygo import (
     ygo_economy_router,
     ygo_matchmaking_router,
     ygo_progression_router,
 )
-from card_tcg_ia.api.ai_router import build_ai_router
-from card_tcg_ia.api.auth_router import router as auth_router
 from card_tcg_ia.api.session_store import DuelSessionStore
 from card_tcg_ia.catalogs.redis_cache import invalidate_tcg_catalog_cache
 from card_tcg_ia.catalogs.sync_pipeline import AutoCatalogSyncPipeline, CatalogSnapshot
@@ -40,7 +43,7 @@ from card_tcg_ia.main import (
 )
 from card_tcg_ia.plugins.magic.scryfall_client import ScryfallCatalogClient
 from card_tcg_ia.plugins.pokemon.catalog import PokemonCatalogClient
-from card_tcg_ia.plugins.ygoprodeck_client import YGOProDeckClient
+from card_tcg_ia.plugins.duel_monsters.ygoprodeck_client import YGOProDeckClient
 from card_tcg_ia.progression.postgres_world_repository import PostgresWorldRepository
 
 settings = get_settings()

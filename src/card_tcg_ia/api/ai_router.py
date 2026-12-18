@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 from typing import Any, Callable
 
@@ -6,6 +6,7 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from card_tcg_ia.ai.agents import AgentExecutionResponse
+from card_tcg_ia.ai.assist_context import build_assist_payload
 from card_tcg_ia.ai.copilot import TacticalCopilotEngine
 from card_tcg_ia.ai.models import (
     AssistantAdviceResponse,
@@ -81,8 +82,17 @@ def build_ai_router(
         if resolved is None:
             return {"error": f"Duel session '{gid}' not found."}
         state, narration = resolved
+        tcg_id = str(getattr(state, "tcg_id", "duel_monsters"))
+        directive = build_assist_payload(
+            tcg_id=tcg_id,
+            format_id=getattr(state, "format_id", None),
+            provider_name=str(engine.settings.ai_provider),
+            user_question="",
+        )
         return {
             "digest": build_compact_board_digest(state),
+            "ruleset_version": directive["ruleset_version"],
+            "format_id": directive["format_id"],
             "recent_narration": _serialize_narration_items(narration[-8:]),
             "heuristic_baseline": engine._extract_heuristic_baseline(
                 state, str(getattr(state, "active_player_id", "player_1"))
@@ -155,9 +165,20 @@ def build_ai_router(
         if resolved is None:
             raise HTTPException(status_code=404, detail=f"Duel '{game_id}' not found.")
         state, narration_lines = resolved
+        tcg_id = str(getattr(state, "tcg_id", "duel_monsters"))
+        provider_name = str(req.provider_override or engine.settings.ai_provider)
+        assist_ctx = build_assist_payload(
+            tcg_id=tcg_id,
+            format_id=getattr(state, "format_id", None),
+            provider_name=provider_name,
+            user_question=req.extra_question or "",
+        )
         event_texts = [
-            getattr(line, "body", None) or getattr(line, "headline", None) or str(line)
-            for line in narration_lines
+            f"[RULESET={assist_ctx['ruleset_version']} FORMAT={assist_ctx['format_id']}]",
+            *[
+                getattr(line, "body", None) or getattr(line, "headline", None) or str(line)
+                for line in narration_lines
+            ],
         ]
         return engine.advise_on_state(
             state,

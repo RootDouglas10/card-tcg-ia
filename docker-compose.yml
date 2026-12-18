@@ -16,13 +16,13 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./docker/postgres/migrations/002_auth_and_profiles.sql:/docker-entrypoint-initdb.d/02-auth.sql:ro
+      - ./docker/postgres/migrations/003_social_and_tcg_progression.sql:/docker-entrypoint-initdb.d/03-social.sql:ro
+      - ./docker/postgres/migrations/004_multi_tcg_world_integration.sql:/docker-entrypoint-initdb.d/04-world.sql:ro
+      - ./docker/postgres/migrations/005_catalog_sync_and_idempotent_settlement.sql:/docker-entrypoint-initdb.d/05-catalog.sql:ro
+      - ./docker/postgres/migrations/006_integrity_hardening.sql:/docker-entrypoint-initdb.d/06-hardening.sql:ro
     networks:
       - tcg_network
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-tcg_admin} -d ${POSTGRES_DB:-card_tcg_ia}"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
 
   redis:
     image: redis:7-alpine
@@ -123,3 +123,5 @@ volumes:
   postgres_data:
   redis_data:
   catalog_cache:
+
+  

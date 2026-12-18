@@ -14,7 +14,7 @@ from card_tcg_ia.plugins.pokemon.catalog import (
     PokemonCatalogClient,
     validate_pokemon_deck,
 )
-from card_tcg_ia.plugins.ygo_catalog import YGOCatalogClient
+from card_tcg_ia.plugins.duel_monsters.ygo_catalog import YGOCatalogClient
 
 _PTCG_LIVE_SUFFIX_RE = re.compile(r"^(.+?)\s+([A-Z]{2,4}(?:-[A-Z]{2})?)\s+(\d+[A-Za-z]?)$")
 

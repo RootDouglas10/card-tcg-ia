@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from threading import RLock
 from typing import Any, Callable
 
@@ -90,8 +90,115 @@ class NarrativeService:
             raise ValueError(f"TCG '{tcg_id}' no soportado en narrativa.")
         return clean  # type: ignore[return-value]
 
+    def _load_from_db_if_configured(self, user_id: str, tcg_id: SupportedNarrativeTcg) -> bool:
+        if self._connection_factory is None:
+            return False
+        key = (user_id, tcg_id)
+        loaded_any = False
+        try:
+            with self._connection_factory() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT current_level, current_rank_id, xp_in_current_level,
+                               total_xp_earned, tomes_balance, active_companion_character_id
+                        FROM narrative_tcg_progress
+                        WHERE user_id = %s AND tcg_id = %s
+                        """,
+                        (user_id, tcg_id),
+                    )
+                    row = cur.fetchone()
+                    if row:
+                        self._progress[key] = _ProgressRecord(
+                            user_id=user_id,
+                            tcg_id=tcg_id,
+                            current_level=int(row[0]),
+                            current_rank_id=str(row[1]),
+                            xp_in_current_level=int(row[2]),
+                            total_xp_earned=int(row[3]),
+                            tomes_balance=int(row[4]),
+                            active_companion_character_id=row[5],
+                        )
+                        loaded_any = True
+
+                    cur.execute(
+                        """
+                        SELECT base_silhouette, expression, outfit_id, frame_id,
+                               companion_or_relic_id, title_badge_id, unlocked_cosmetics
+                        FROM narrative_player_avatars
+                        WHERE user_id = %s AND tcg_id = %s
+                        """,
+                        (user_id, tcg_id),
+                    )
+                    av_row = cur.fetchone()
+                    if av_row:
+                        raw_unlocked = av_row[6]
+                        if isinstance(raw_unlocked, str):
+                            unlocked_list = json.loads(raw_unlocked)
+                        else:
+                            unlocked_list = list(raw_unlocked or [])
+                        self._avatars[key] = PlayerAvatarConfig(
+                            user_id=user_id,
+                            tcg_id=tcg_id,
+                            base_silhouette=str(av_row[0]),
+                            expression=str(av_row[1]),  # type: ignore[arg-type]
+                            outfit_id=str(av_row[2]),
+                            frame_id=str(av_row[3]),
+                            companion_or_relic_id=str(av_row[4]),
+                            title_badge_id=str(av_row[5]),
+                            unlocked_cosmetics=unlocked_list,
+                        )
+                        loaded_any = True
+
+                    cur.execute(
+                        """
+                        SELECT character_id, unlocked_at_level, affinity_points, interactions_count
+                        FROM narrative_character_unlocks
+                        WHERE user_id = %s AND tcg_id = %s
+                        """,
+                        (user_id, tcg_id),
+                    )
+                    char_rows = cur.fetchall() or []
+                    if char_rows:
+                        char_map = self._characters.setdefault(key, {})
+                        for cid, ulv, aff, inter in char_rows:
+                            char_map[str(cid)] = _CharacterStateRecord(
+                                character_id=str(cid),
+                                unlocked_at_level=int(ulv),
+                                affinity_points=int(aff),
+                                interactions_count=int(inter),
+                            )
+                        loaded_any = True
+
+                    cur.execute(
+                        """
+                        SELECT mission_id, current_count, target_count, completed, claimed
+                        FROM narrative_mission_progress
+                        WHERE user_id = %s AND tcg_id = %s
+                        """,
+                        (user_id, tcg_id),
+                    )
+                    mission_rows = cur.fetchall() or []
+                    if mission_rows:
+                        m_map = self._missions.setdefault(key, {})
+                        for mid, cur_c, tgt_c, comp, clm in mission_rows:
+                            m_map[str(mid)] = _MissionStateRecord(
+                                mission_id=str(mid),
+                                current_count=int(cur_c),
+                                target_count=int(tgt_c),
+                                completed=bool(comp),
+                                claimed=bool(clm),
+                            )
+                        loaded_any = True
+        except Exception:
+            return False
+        return loaded_any
+
     def _ensure_initialized(self, user_id: str, tcg_id: SupportedNarrativeTcg) -> None:
         key = (user_id, tcg_id)
+        if key not in self._progress:
+            self._load_from_db_if_configured(user_id, tcg_id)
+
         if key not in self._progress:
             initial_chars = list_unlocked_characters_for_level(tcg_id, 0)
             guide_id = initial_chars[0].character_id if initial_chars else None
@@ -129,7 +236,9 @@ class NarrativeService:
                 )
             self._missions[key] = mission_map
 
-    def _pending_gate_mission_ids(self, user_id: str, tcg_id: SupportedNarrativeTcg, level: int) -> list[str]:
+    def _pending_gate_mission_ids(
+        self, user_id: str, tcg_id: SupportedNarrativeTcg, level: int
+    ) -> list[str]:
         gate_defs = list_gate_missions_for_level(tcg_id, level)
         if not gate_defs:
             return []
@@ -233,7 +342,69 @@ class NarrativeService:
                     )
                 conn.commit()
         except Exception:
-            # Si la BD no está disponible en entorno local/tests, mantiene continuidad en memoria
+            pass
+
+    def _persist_characters_and_missions_if_configured(
+        self, user_id: str, tcg_id: SupportedNarrativeTcg
+    ) -> None:
+        if self._connection_factory is None:
+            return
+        key = (user_id, tcg_id)
+        char_map = self._characters.get(key, {})
+        mission_map = self._missions.get(key, {})
+        try:
+            with self._connection_factory() as conn:
+                with conn.cursor() as cur:
+                    for st in char_map.values():
+                        cur.execute(
+                            """
+                            INSERT INTO narrative_character_unlocks (
+                                user_id, tcg_id, character_id, unlocked_at_level,
+                                affinity_points, interactions_count, unlocked_at
+                            ) VALUES (%s, %s, %s, %s, %s, %s, NOW())
+                            ON CONFLICT (user_id, tcg_id, character_id) DO UPDATE SET
+                                unlocked_at_level = LEAST(
+                                    narrative_character_unlocks.unlocked_at_level,
+                                    EXCLUDED.unlocked_at_level
+                                ),
+                                affinity_points = EXCLUDED.affinity_points,
+                                interactions_count = EXCLUDED.interactions_count
+                            """,
+                            (
+                                user_id,
+                                tcg_id,
+                                st.character_id,
+                                st.unlocked_at_level,
+                                st.affinity_points,
+                                st.interactions_count,
+                            ),
+                        )
+                    for m in mission_map.values():
+                        cur.execute(
+                            """
+                            INSERT INTO narrative_mission_progress (
+                                user_id, tcg_id, mission_id, current_count,
+                                target_count, completed, claimed, updated_at
+                            ) VALUES (%s, %s, %s, %s, %s, %s, %s, NOW())
+                            ON CONFLICT (user_id, tcg_id, mission_id) DO UPDATE SET
+                                current_count = EXCLUDED.current_count,
+                                target_count = EXCLUDED.target_count,
+                                completed = EXCLUDED.completed,
+                                claimed = EXCLUDED.claimed,
+                                updated_at = NOW()
+                            """,
+                            (
+                                user_id,
+                                tcg_id,
+                                m.mission_id,
+                                m.current_count,
+                                m.target_count,
+                                m.completed,
+                                m.claimed,
+                            ),
+                        )
+                conn.commit()
+        except Exception:
             pass
 
     def get_progress(self, user_id: str, tcg_id: str) -> TcgLevelProgressView:
@@ -287,7 +458,6 @@ class NarrativeService:
                 if rec.xp_in_current_level < xp_req:
                     break
                 if is_gate:
-                    # En nivel de corte de rango la XP queda al tope esperando level_up explícito con Tomos
                     rec.xp_in_current_level = xp_req
                     break
 
@@ -303,6 +473,7 @@ class NarrativeService:
                 rec.xp_in_current_level = 0
 
             self._persist_progress_if_configured(user_id, clean_tcg)
+            self._persist_characters_and_missions_if_configured(user_id, clean_tcg)
             progress = self.get_progress(user_id, clean_tcg)
             return {
                 "levels_gained": levels_gained,
@@ -364,6 +535,7 @@ class NarrativeService:
                 }
 
             self._persist_progress_if_configured(user_id, clean_tcg)
+            self._persist_characters_and_missions_if_configured(user_id, clean_tcg)
             return {
                 "new_level": rec.current_level,
                 "rank_changed": rank_changed,
@@ -500,6 +672,7 @@ class NarrativeService:
             st.interactions_count += 1
             st.affinity_points += 5
 
+            self._persist_characters_and_missions_if_configured(user_id, clean_tcg)
             return {
                 "character_id": char_def.character_id,
                 "display_name": char_def.display_name,
@@ -586,6 +759,7 @@ class NarrativeService:
                     }
                 )
 
+            self._persist_characters_and_missions_if_configured(user_id, clean_tcg)
             return {
                 "event_key": event_key,
                 "updated_missions": updated_missions,
@@ -622,6 +796,7 @@ class NarrativeService:
                 auto_level_non_gate=True,
             )
 
+            self._persist_characters_and_missions_if_configured(user_id, clean_tcg)
             return {
                 "mission_id": mission_id,
                 "xp_granted": mission.xp_reward,

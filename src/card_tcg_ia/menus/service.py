@@ -461,3 +461,62 @@ class MenusService:
             self._muted_opponents.pop(key, None)
         for key in [k for k in self._last_emote_ts if k[1] == user_id]:
             self._last_emote_ts.pop(key, None)
+
+    def __init__(
+        self,
+        settings_store: SettingsStore,
+        social_auth_service: SocialAuthService | None = None,
+        emote_cooldown_seconds: float = 3.0,
+        dsn: str | None = None,
+    ) -> None:
+        self._settings_store = settings_store
+        self._social_auth_service = social_auth_service
+        self._emote_cooldown_seconds = emote_cooldown_seconds
+        self._dsn = (dsn or "").strip() or None
+        self._pg_enabled = False
+
+        self._inbox_by_user: dict[str, list[InboxGiftItem]] = {}
+        self._muted_opponents: dict[tuple[str, str], bool] = {}
+        self._last_emote_ts: dict[tuple[str, str], float] = {}
+        self._emote_history: dict[str, list[MatchEmoteEvent]] = {}
+        self._reports: list[MatchReportRecord] = []
+
+        if self._dsn:
+            self._init_pg_schema()
+
+    def _init_pg_schema(self) -> None:
+        try:
+            import psycopg
+
+            with psycopg.connect(self._dsn, connect_timeout=2) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS menu_inbox_gifts (
+                            user_id TEXT NOT NULL,
+                            gift_id TEXT NOT NULL,
+                            tcg_id TEXT NOT NULL,
+                            claimed BOOLEAN NOT NULL DEFAULT FALSE,
+                            payload JSONB NOT NULL,
+                            PRIMARY KEY (user_id, gift_id)
+                        )
+                        """
+                    )
+                    cur.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS menu_match_reports (
+                            report_id TEXT PRIMARY KEY,
+                            game_id TEXT NOT NULL,
+                            tcg_id TEXT NOT NULL,
+                            reporter_user_id TEXT NOT NULL,
+                            reported_user_id TEXT NOT NULL,
+                            reason TEXT NOT NULL,
+                            details TEXT NOT NULL,
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        )
+                        """
+                    )
+                conn.commit()
+            self._pg_enabled = True
+        except Exception:
+            self._pg_enabled = False

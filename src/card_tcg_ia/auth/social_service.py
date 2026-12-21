@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
 import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import Any
 from urllib.parse import urlencode
 
 from card_tcg_ia.auth.social_models import (
@@ -46,18 +48,172 @@ _PROVIDER_AUTH_BASE_URLS: dict[SocialProvider, str] = {
 
 
 class SocialAuthService:
-    """Gestiona login OAuth/OIDC aislado de cuentas locales y crea perfiles Nivel 0."""
+    """Gestiona login OAuth/OIDC aislado con Redis (state TTL) y PostgreSQL (cuentas)."""
 
     def __init__(
         self,
         settings_store: SettingsStore,
         state_ttl_seconds: int = 300,
+        dsn: str | None = None,
+        redis_client: Any | None = None,
     ) -> None:
         self._settings_store = settings_store
         self._state_ttl_seconds = state_ttl_seconds
+        self._dsn = (dsn or "").strip() or None
+        self._redis = redis_client
+        self._pg_enabled = False
+
         self._pending_states: dict[str, _PendingOAuthState] = {}
         self._accounts_by_key: dict[tuple[SocialProvider, str], SocialAccountRecord] = {}
         self._accounts_by_id: dict[str, SocialAccountRecord] = {}
+
+        if self._dsn:
+            self._init_pg_schema()
+
+    def _init_pg_schema(self) -> None:
+        try:
+            import psycopg
+
+            with psycopg.connect(self._dsn, connect_timeout=2) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS social_accounts (
+                            user_id TEXT PRIMARY KEY,
+                            auth_provider TEXT NOT NULL,
+                            provider_subject_id TEXT NOT NULL,
+                            payload JSONB NOT NULL,
+                            UNIQUE (auth_provider, provider_subject_id)
+                        )
+                        """
+                    )
+                conn.commit()
+            self._pg_enabled = True
+        except Exception:
+            self._pg_enabled = False
+
+    def _save_pending_state(self, state: str, pending: _PendingOAuthState) -> None:
+        if self._redis is not None:
+            try:
+                raw = json.dumps(
+                    {
+                        "provider": pending.provider,
+                        "initial_tcg_id": pending.initial_tcg_id,
+                        "nonce": pending.nonce,
+                        "redirect_uri": pending.redirect_uri,
+                        "expires_at": pending.expires_at.isoformat(),
+                    }
+                )
+                self._redis.setex(f"oauth:state:{state}", self._state_ttl_seconds, raw)
+                return
+            except Exception:
+                pass
+        self._pending_states[state] = pending
+
+    def _pop_pending_state(self, state: str) -> _PendingOAuthState | None:
+        if self._redis is not None:
+            try:
+                key = f"oauth:state:{state}"
+                raw = self._redis.get(key)
+                if raw is not None:
+                    self._redis.delete(key)
+                    data = json.loads(raw)
+                    return _PendingOAuthState(
+                        provider=data["provider"],
+                        initial_tcg_id=data["initial_tcg_id"],
+                        nonce=data["nonce"],
+                        redirect_uri=data["redirect_uri"],
+                        expires_at=datetime.fromisoformat(data["expires_at"]),
+                    )
+            except Exception:
+                pass
+        return self._pending_states.pop(state, None)
+
+    def _save_account_pg(self, record: SocialAccountRecord) -> None:
+        if not self._pg_enabled or not self._dsn:
+            return
+        try:
+            import psycopg
+
+            with psycopg.connect(self._dsn, connect_timeout=2) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO social_accounts (user_id, auth_provider, provider_subject_id, payload)
+                        VALUES (%s, %s, %s, %s::jsonb)
+                        ON CONFLICT (user_id)
+                        DO UPDATE SET payload = EXCLUDED.payload
+                        """,
+                        (
+                            record.user_id,
+                            record.auth_provider,
+                            record.provider_subject_id,
+                            record.model_dump_json(),
+                        ),
+                    )
+                conn.commit()
+        except Exception:
+            pass
+
+    def _load_account_by_key_pg(
+        self, provider: SocialProvider, subject_id: str
+    ) -> SocialAccountRecord | None:
+        if not self._pg_enabled or not self._dsn:
+            return None
+        try:
+            import psycopg
+
+            with psycopg.connect(self._dsn, connect_timeout=2) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT payload FROM social_accounts
+                        WHERE auth_provider = %s AND provider_subject_id = %s
+                        """,
+                        (provider, subject_id),
+                    )
+                    row = cur.fetchone()
+                    if row is None:
+                        return None
+                    raw = row[0] if isinstance(row[0], dict) else json.loads(row[0])
+                    return SocialAccountRecord.model_validate(raw)
+        except Exception:
+            return None
+
+    def _load_account_by_id_pg(self, user_id: str) -> SocialAccountRecord | None:
+        if not self._pg_enabled or not self._dsn:
+            return None
+        try:
+            import psycopg
+
+            with psycopg.connect(self._dsn, connect_timeout=2) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT payload FROM social_accounts WHERE user_id = %s",
+                        (user_id,),
+                    )
+                    row = cur.fetchone()
+                    if row is None:
+                        return None
+                    raw = row[0] if isinstance(row[0], dict) else json.loads(row[0])
+                    return SocialAccountRecord.model_validate(raw)
+        except Exception:
+            return None
+
+    def _delete_account_pg(self, user_id: str) -> bool:
+        if not self._pg_enabled or not self._dsn:
+            return False
+        try:
+            import psycopg
+
+            with psycopg.connect(self._dsn, connect_timeout=2) as conn:
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM social_accounts WHERE user_id = %s", (user_id,))
+                    deleted = cur.rowcount > 0
+                conn.commit()
+            return deleted
+        except Exception:
+            return False
 
     def start_login(
         self,
@@ -69,12 +225,15 @@ class SocialAuthService:
         nonce = secrets.token_urlsafe(16)
         expires_at = datetime.now(timezone.utc) + timedelta(seconds=self._state_ttl_seconds)
 
-        self._pending_states[state] = _PendingOAuthState(
-            provider=provider,
-            initial_tcg_id=initial_tcg_id,
-            nonce=nonce,
-            redirect_uri=redirect_uri,
-            expires_at=expires_at,
+        self._save_pending_state(
+            state,
+            _PendingOAuthState(
+                provider=provider,
+                initial_tcg_id=initial_tcg_id,
+                nonce=nonce,
+                redirect_uri=redirect_uri,
+                expires_at=expires_at,
+            ),
         )
 
         query = urlencode(
@@ -103,7 +262,7 @@ class SocialAuthService:
         state: str,
         identity: VerifiedSocialIdentity,
     ) -> SocialLoginResult:
-        pending = self._pending_states.pop(state, None)
+        pending = self._pop_pending_state(state)
         now = datetime.now(timezone.utc)
         if pending is None or pending.provider != provider or pending.expires_at < now:
             raise InvalidSocialStateError("Estado OAuth inválido o expirado.")
@@ -113,6 +272,11 @@ class SocialAuthService:
 
         account_key = (provider, identity.provider_subject_id)
         existing = self._accounts_by_key.get(account_key)
+        if existing is None:
+            existing = self._load_account_by_key_pg(provider, identity.provider_subject_id)
+            if existing is not None:
+                self._accounts_by_key[account_key] = existing
+                self._accounts_by_id[existing.user_id] = existing
 
         if existing is None:
             user_id = f"soc_{provider}_{secrets.token_hex(8)}"
@@ -139,6 +303,7 @@ class SocialAuthService:
             )
             self._accounts_by_key[account_key] = record
             self._accounts_by_id[user_id] = record
+            self._save_account_pg(record)
 
             # Inicializa las 3 capas de ajustes con el proveedor social
             self._settings_store.patch_profile(
@@ -177,6 +342,8 @@ class SocialAuthService:
                 auth_provider=provider,
             )
 
+        self._save_account_pg(existing)
+
         return SocialLoginResult(
             user_id=existing.user_id,
             auth_provider=provider,
@@ -197,13 +364,19 @@ class SocialAuthService:
             )
 
     def get_account(self, user_id: str) -> SocialAccountRecord | None:
-        return self._accounts_by_id.get(user_id)
+        found = self._accounts_by_id.get(user_id)
+        if found is None:
+            found = self._load_account_by_id_pg(user_id)
+            if found is not None:
+                self._accounts_by_id[user_id] = found
+                self._accounts_by_key[(found.auth_provider, found.provider_subject_id)] = found
+        return found
 
     def delete_account(self, user_id: str) -> bool:
         record = self._accounts_by_id.pop(user_id, None)
-        if record is None:
-            return False
-        self._accounts_by_key.pop(
-            (record.auth_provider, record.provider_subject_id), None
-        )
-        return True
+        if record is not None:
+            self._accounts_by_key.pop(
+                (record.auth_provider, record.provider_subject_id), None
+            )
+        pg_deleted = self._delete_account_pg(user_id)
+        return (record is not None) or pg_deleted

@@ -307,3 +307,39 @@ def test_permanent_account_deletion_works_for_social_and_resets_to_level_0() -> 
     assert cb2.json()["is_new_social_account"] is True
     assert cb2.json()["player_level"] == 0
     assert cb2.json()["user_id"] != old_user_id
+
+def test_social_callback_issues_session_token() -> None:
+    settings_store = SettingsStore()
+    social_service = SocialAuthService(settings_store=settings_store)
+    idem = _FakeIdempotencyStore()
+
+    app = FastAPI()
+    app.include_router(
+        build_social_auth_router(
+            social_auth_service=social_service,
+            idempotency_store=idem,  # type: ignore[arg-type]
+            token_issuer=lambda data: f"jwt-for-{data['user_id']}",
+        )
+    )
+    client = TestClient(app)
+
+    start = client.post(
+        "/api/v1/auth/social/apple/start",
+        json={"initial_tcg_id": "magic", "redirect_uri": "http://localhost:3000/auth/callback"},
+    )
+    cb = client.post(
+        "/api/v1/auth/social/apple/callback",
+        json={
+            "state": start.json()["state"],
+            "identity": {
+                "provider": "apple",
+                "provider_subject_id": "apple-sub-jwt-1",
+                "display_name": "Jace",
+            },
+        },
+        headers={"Idempotency-Key": "apple-jwt-1"},
+    )
+    assert cb.status_code == 200
+    body = cb.json()
+    assert body["token_type"] == "bearer"
+    assert body["access_token"] == f"jwt-for-{body['user_id']}"

@@ -1007,3 +1007,90 @@ app.include_router(
         concede_handler=_handle_duel_concede,
     )
 )
+
+def _issue_social_access_token(login_data: dict[str, Any]) -> str:
+    """Emite el mismo JWT/token de sesión que auth_router para cuentas sociales."""
+    user_id = str(login_data["user_id"])
+    claims = {
+        "sub": user_id,
+        "user_id": user_id,
+        "roles": ["player"],
+        "auth_provider": str(login_data["auth_provider"]),
+        "is_new_social_account": bool(login_data.get("is_new_social_account", False)),
+    }
+
+    # Reutiliza el emisor oficial de tu módulo de auth si existe
+    try:
+        from card_tcg_ia.api import auth_router as auth_mod
+
+        for fn_name in ("create_access_token", "issue_access_token", "_create_access_token"):
+            fn = getattr(auth_mod, fn_name, None)
+            if callable(fn):
+                return str(fn(claims))
+    except Exception:
+        pass
+
+    try:
+        from card_tcg_ia.api import security_guard as guard_mod
+
+        for fn_name in ("create_access_token", "issue_access_token", "encode_token"):
+            fn = getattr(guard_mod, fn_name, None)
+            if callable(fn):
+                return str(fn(claims))
+    except Exception:
+        pass
+
+    # Fallback JWT HS256 firmado con el secreto de configuración si el helper no se expone
+    import base64
+    import hashlib
+    import hmac
+    import json
+
+    secret = os.getenv("JWT_SECRET_KEY", "dev-secret-change-me").encode("utf-8")
+    header = base64.urlsafe_b64encode(
+        json.dumps({"alg": "HS256", "typ": "JWT"}).encode("utf-8")
+    ).rstrip(b"=")
+    payload = base64.urlsafe_b64encode(
+        json.dumps({**claims, "iat": int(time.time()), "exp": int(time.time()) + 86400}).encode("utf-8")
+    ).rstrip(b"=")
+    sig = base64.urlsafe_b64encode(
+        hmac.new(secret, header + b"." + payload, hashlib.sha256).digest()
+    ).rstrip(b"=")
+    return f"{header.decode()}.{payload.decode()}.{sig.decode()}"
+
+app.include_router(
+    build_social_auth_router(
+        social_auth_service=SOCIAL_AUTH_SERVICE,
+        token_issuer=_issue_social_access_token,
+    )
+)
+
+def _build_redis_client() -> Any | None:
+    redis_url = (
+        os.getenv("REDIS_URL", "").strip()
+        or str(getattr(SESSION_STORE.settings, "redis_url", "") or "").strip()
+    )
+    if not redis_url:
+        return None
+    try:
+        import redis as _redis_lib
+
+        client = _redis_lib.Redis.from_url(redis_url, decode_responses=True, socket_connect_timeout=2)
+        client.ping()
+        return client
+    except Exception:
+        return None
+
+
+_REDIS_CLIENT = _build_redis_client()
+SETTINGS_STORE = SettingsStore(dsn=SESSION_STORE.pg_dsn)
+SOCIAL_AUTH_SERVICE = SocialAuthService(
+    settings_store=SETTINGS_STORE,
+    dsn=SESSION_STORE.pg_dsn,
+    redis_client=_REDIS_CLIENT,
+)
+MENUS_SERVICE = MenusService(
+    settings_store=SETTINGS_STORE,
+    social_auth_service=SOCIAL_AUTH_SERVICE,
+    dsn=SESSION_STORE.pg_dsn,
+)

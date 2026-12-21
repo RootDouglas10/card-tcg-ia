@@ -22,6 +22,7 @@ from card_tcg_ia.auth.social_service import (
     SocialLinkingDisabledError,
 )
 
+from typing import Any, Callable
 
 class SocialAuthCallbackRequest(BaseModel):
     state: str = Field(min_length=8, max_length=256)
@@ -35,6 +36,7 @@ class SocialLinkAttemptRequest(BaseModel):
 def build_social_auth_router(
     social_auth_service: SocialAuthService,
     idempotency_store: IdempotencyStore | None = None,
+    token_issuer: TokenIssuer | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1/auth/social", tags=["social-auth"])
     idem_store = idempotency_store or get_default_idempotency_store()
@@ -67,7 +69,11 @@ def build_social_auth_router(
                     state=payload.state,
                     identity=payload.identity,
                 )
-                return result.model_dump(mode="json")
+                data = result.model_dump(mode="json")
+                if token_issuer is not None:
+                    data["access_token"] = token_issuer(data)
+                    data["token_type"] = "bearer"
+                return data
             except InvalidSocialStateError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -104,3 +110,5 @@ def build_social_auth_router(
         )
 
     return router
+
+TokenIssuer = Callable[[dict[str, Any]], str]

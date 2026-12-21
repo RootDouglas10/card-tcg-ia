@@ -57,3 +57,5 @@ class SocialLoginResult(BaseModel):
     email: str | None = None
     avatar_url: str | None = None
     last_synced_at: datetime
+    access_token: str | None = None
+    token_type: str = "bearer"

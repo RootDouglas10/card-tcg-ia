@@ -1,11 +1,16 @@
 ﻿from __future__ import annotations
 
 import copy
+import os
+import re
+import threading
+import time
 import uuid
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from card_tcg_ia import __version__
@@ -14,9 +19,19 @@ from card_tcg_ia.ai.narrator import AnimeNarrator, NarrationLine
 from card_tcg_ia.ai.strategist import HeuristicStrategist
 from card_tcg_ia.api import social_router, worlds_router
 from card_tcg_ia.api.ai_router import build_ai_router
+from card_tcg_ia.api.ai_security import (
+    AIQuotaTracker,
+    MAX_CATALOG_CARDS_BATCH,
+    MAX_CATALOG_RULES_BATCH,
+    MAX_CATALOG_SETS_BATCH,
+    sanitize_untrusted_prompt_text,
+    validate_catalog_sync_payload,
+    verify_mcp_bridge_request,
+)
 from card_tcg_ia.api.auth_router import router as auth_router
 from card_tcg_ia.api.deck_lab_router import build_deck_lab_router
 from card_tcg_ia.api.draft_router import build_draft_router
+from card_tcg_ia.api.mcp_secure_router import build_mcp_secure_router
 from card_tcg_ia.api.p2p_exchange_router import build_p2p_exchange_router
 from card_tcg_ia.api.replays_router import build_replays_router
 from card_tcg_ia.api.routers.magic import (
@@ -34,7 +49,12 @@ from card_tcg_ia.api.routers.ygo import (
     ygo_matchmaking_router,
     ygo_progression_router,
 )
+from card_tcg_ia.api.security_guard import (
+    AuthenticatedPrincipal,
+    get_optional_principal,
+)
 from card_tcg_ia.api.session_store import DuelSessionStore
+from card_tcg_ia.api.tournaments_router import build_tournaments_router
 from card_tcg_ia.catalogs.redis_cache import invalidate_tcg_catalog_cache
 from card_tcg_ia.catalogs.sync_pipeline import AutoCatalogSyncPipeline, CatalogSnapshot
 from card_tcg_ia.config import get_settings
@@ -53,9 +73,8 @@ from card_tcg_ia.plugins.pokemon.catalog import PokemonCatalogClient
 from card_tcg_ia.progression.deck_lab import DeckLaboratoryService
 from card_tcg_ia.progression.draft_service import DraftAndFormatService
 from card_tcg_ia.progression.postgres_world_repository import PostgresWorldRepository
-from card_tcg_ia.social.p2p_exchange import P2PExchangeService
-from card_tcg_ia.api.tournaments_router import build_tournaments_router
 from card_tcg_ia.progression.tournaments_service import SwissTournamentAndGuildService
+from card_tcg_ia.social.p2p_exchange import P2PExchangeService
 
 settings = get_settings()
 SESSION_STORE = DuelSessionStore(settings=settings)
@@ -68,7 +87,48 @@ TOURNAMENTS_SERVICE = SwissTournamentAndGuildService(
     dsn=SESSION_STORE.pg_dsn,
     world_repo=WORLD_REPO,
 )
+AI_QUOTA_TRACKER = AIQuotaTracker()
 CATALOG_SYNC_PIPELINE = AutoCatalogSyncPipeline(cache_invalidator=invalidate_tcg_catalog_cache)
+
+
+def _resolve_cors_origins() -> list[str]:
+    env_origins = os.getenv("CORS_ALLOWED_ORIGINS", "").strip()
+    if env_origins:
+        return [o.strip() for o in env_origins.split(",") if o.strip()]
+    return [
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ]
+
+
+class _SlidingWindowRateLimiter:
+    """Rate limiter en memoria thread-safe por ventana deslizante (Fase D)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._buckets: dict[str, list[float]] = {}
+
+    def reset(self) -> None:
+        with self._lock:
+            self._buckets.clear()
+
+    def allow(self, key: str, *, max_requests: int, window_seconds: float) -> tuple[bool, int]:
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        with self._lock:
+            timestamps = [t for t in self._buckets.get(key, []) if t > cutoff]
+            if len(timestamps) >= max_requests:
+                retry_after = max(1, int(timestamps[0] + window_seconds - now) + 1)
+                self._buckets[key] = timestamps
+                return False, retry_after
+            timestamps.append(now)
+            self._buckets[key] = timestamps
+            return True, 0
+
+
+RATE_LIMITER = _SlidingWindowRateLimiter()
 
 app = FastAPI(
     title="Card TCG IA — Multi-TCG API",
@@ -81,16 +141,150 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-    ],
+    allow_origins=_resolve_cors_origins(),
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "X-MCP-Bridge-Token"],
 )
+
+_AI_DUEL_PATH_RE = re.compile(r"^/api/v1/(?:ai/duels|duels)/([^/]+)")
+
+
+def _apply_security_headers(response: JSONResponse | Any, path: str) -> Any:
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    if path.startswith("/api/v1/auth") or path.startswith("/api/v1/social/exchange"):
+        response.headers.setdefault("Cache-Control", "no-store, no-cache, must-revalidate")
+    if os.getenv("APP_ENV", "development").strip().lower() in {"production", "prod", "staging"}:
+        response.headers.setdefault(
+            "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+        )
+    return response
+
+
+def _should_apply_rate_limit(request: Request, client_ip: str) -> bool:
+    if os.getenv("RATE_LIMIT_ENABLED", "true").strip().lower() in {"0", "false", "no"}:
+        return False
+    force_hdr = (request.headers.get("x-enforce-rate-limit") or "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    force_env = os.getenv("RATE_LIMIT_FORCE_IN_TESTS", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    # En Starlette TestClient el host virtual es 'testclient'; solo aplicamos límite ahí
+    # si la prueba de seguridad lo solicita explícitamente, evitando falsos 429 en pytest.
+    if client_ip == "testclient" and not (force_hdr or force_env):
+        return False
+    return True
+
+
+def _should_enforce_root_jsonrpc_mcp_auth(request: Request) -> bool:
+    """
+    Las subrutas nuevas (/api/v1/ai/mcp/tools y /api/v1/ai/mcp/invoke) siempre exigen
+    MCP_BRIDGE_TOKEN vía Depends(verify_mcp_bridge_request).
+    La ruta raíz JSON-RPC (/api/v1/ai/mcp) lo exige siempre en producción/staging,
+    cuando MCP_BRIDGE_TOKEN está configurado en entorno, o cuando se envía un encabezado MCP.
+    """
+    app_env = os.getenv("APP_ENV", "development").strip().lower()
+    if app_env in {"production", "prod", "staging"}:
+        return True
+    if os.getenv("MCP_BRIDGE_TOKEN", "").strip():
+        return True
+    if request.headers.get("x-mcp-bridge-token"):
+        return True
+    if (request.headers.get("x-enforce-mcp-auth") or "").strip().lower() in {"1", "true", "yes"}:
+        return True
+    return False
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    request_id = uuid.uuid4().hex[:12]
+    resp = JSONResponse(
+        status_code=500,
+        content={
+            "detail": "Error interno del servidor.",
+            "request_id": request_id,
+        },
+    )
+    return _apply_security_headers(resp, request.url.path)
+
+
+@app.middleware("http")
+async def enforce_perimeter_ai_and_mcp_middleware(request: Request, call_next: Any) -> Any:
+    path = request.url.path
+    client_ip = request.client.host if request.client else "unknown"
+
+    # 1) Rate limiting perimetral
+    if _should_apply_rate_limit(request, client_ip):
+        custom_bucket = request.headers.get("x-rate-limit-bucket") or client_ip
+        if path.startswith("/api/v1/auth"):
+            max_req = int(os.getenv("RATE_LIMIT_AUTH_PER_MIN", "30"))
+            allowed, retry_after = RATE_LIMITER.allow(
+                f"auth:{custom_bucket}", max_requests=max_req, window_seconds=60.0
+            )
+        elif "/catalogs/" in path and path.endswith("/sync"):
+            max_req = int(os.getenv("RATE_LIMIT_SYNC_PER_MIN", "10"))
+            allowed, retry_after = RATE_LIMITER.allow(
+                f"sync:{custom_bucket}", max_requests=max_req, window_seconds=60.0
+            )
+        else:
+            max_req = int(os.getenv("RATE_LIMIT_API_PER_MIN", "240"))
+            allowed, retry_after = RATE_LIMITER.allow(
+                f"api:{custom_bucket}", max_requests=max_req, window_seconds=60.0
+            )
+
+        if not allowed:
+            resp = JSONResponse(
+                status_code=429,
+                content={"detail": "Demasiadas solicitudes; reintenta más tarde."},
+                headers={"Retry-After": str(retry_after)},
+            )
+            return _apply_security_headers(resp, path)
+
+    # 2) Guardia MCP Bridge
+    if path.startswith("/api/v1/ai/mcp/"):
+        try:
+            verify_mcp_bridge_request(
+                request,
+                x_mcp_bridge_token=request.headers.get("x-mcp-bridge-token"),
+                authorization=request.headers.get("authorization"),
+            )
+        except HTTPException as exc:
+            resp = JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+            return _apply_security_headers(resp, path)
+    elif path == "/api/v1/ai/mcp" and _should_enforce_root_jsonrpc_mcp_auth(request):
+        try:
+            verify_mcp_bridge_request(
+                request,
+                x_mcp_bridge_token=request.headers.get("x-mcp-bridge-token"),
+                authorization=request.headers.get("authorization"),
+            )
+        except HTTPException as exc:
+            resp = JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+            return _apply_security_headers(resp, path)
+
+    # 3) Cuota de llamadas por duelo para endpoints de asistencia IA
+    elif request.method == "POST" and (
+        (path.startswith("/api/v1/ai/") and not path.startswith("/api/v1/ai/mcp"))
+        or path.endswith("/ai/assist")
+    ):
+        match = _AI_DUEL_PATH_RE.match(path)
+        scope_key = f"duel:{match.group(1)}" if match else f"ai_path:{path}"
+        try:
+            AI_QUOTA_TRACKER.check_and_consume(scope_key)
+        except HTTPException as exc:
+            resp = JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+            return _apply_security_headers(resp, path)
+
+    response = await call_next(request)
+    return _apply_security_headers(response, path)
 
 
 class CreateDuelRequest(BaseModel):
@@ -100,12 +294,22 @@ class CreateDuelRequest(BaseModel):
 class SyncCatalogRequest(BaseModel):
     force_refresh: bool = True
     source_version: str = Field(default="latest", max_length=64)
-    sets: list[dict[str, Any]] = Field(default_factory=list)
-    cards: list[dict[str, Any]] = Field(default_factory=list)
-    legality_rules: list[dict[str, Any]] = Field(default_factory=list)
+    sets: list[dict[str, Any]] = Field(
+        default_factory=list, max_length=MAX_CATALOG_SETS_BATCH
+    )
+    cards: list[dict[str, Any]] = Field(
+        default_factory=list, max_length=MAX_CATALOG_CARDS_BATCH
+    )
+    legality_rules: list[dict[str, Any]] = Field(
+        default_factory=list, max_length=MAX_CATALOG_RULES_BATCH
+    )
 
 
 _ACTIVE_SESSIONS: dict[str, dict[str, Any]] = {}
+
+
+def _supported_tcgs_list() -> list[str]:
+    return [k for k in PLUGINS.keys() if k != "generic"]
 
 
 def _instantiate_plugin(entry: Any) -> Any:
@@ -159,10 +363,6 @@ def _persist_live_session(
 
 
 def _get_or_restore_session(game_id: str) -> dict[str, Any] | None:
-    """
-    Devuelve la sesión activa en proceso o la rehidrata transparentemente
-    desde Redis 7 / PostgreSQL 17 si el servidor fue reiniciado.
-    """
     existing = _ACTIVE_SESSIONS.get(game_id)
     if existing is not None:
         return existing
@@ -227,6 +427,11 @@ def _spawn_what_if_branch_session(
     if plugin_entry is None:
         raise HTTPException(status_code=400, detail=f"TCG '{tcg_id}' no soportado.")
 
+    safe_label_info = sanitize_untrusted_prompt_text(
+        label, field_name="label", max_len=120, wrap_xml_tag=False
+    )
+    clean_label = safe_label_info["raw_clean"] or "What-If Line"
+
     branch_game_id = f"{tcg_id}-whatif-{uuid.uuid4().hex[:8]}"
     cloned_state = GameState.model_validate(copy.deepcopy(snapshot.state_snapshot))
     cloned_state.game_id = branch_game_id
@@ -246,7 +451,7 @@ def _spawn_what_if_branch_session(
         NarrationLine(
             event_type="what_if_branched",
             style="shonen_duel",
-            headline=f"¡LÍNEA WHAT-IF: {label.upper()}!",
+            headline=f"¡LÍNEA WHAT-IF: {clean_label.upper()}!",
             body=(
                 f"Rebobinado desde {snapshot.game_id} (paso {snapshot.step_index}, "
                 f"turno {snapshot.turn_number}, fase {snapshot.phase})."
@@ -299,15 +504,25 @@ def build_duel_ai_directive(
     format_id: str | None = None,
     legality_overrides: list[str] | None = None,
 ) -> dict[str, Any]:
+    AI_QUOTA_TRACKER.check_and_consume(f"duel_directive:{game_id}")
+    sanitized_q = sanitize_untrusted_prompt_text(user_question, field_name="user_question")
+
     session = _get_or_restore_session(game_id)
     tcg_id = str(session["tcg_id"]) if session is not None else "duel_monsters"
-    return build_assist_payload(
+    directive = build_assist_payload(
         tcg_id=tcg_id,
         format_id=format_id,
         provider_name=provider_name,
-        user_question=user_question,
+        user_question=sanitized_q["sanitized_text"],
         legality_overrides=legality_overrides,
     )
+    return {
+        **directive,
+        "prompt_security": {
+            "untrusted_input_isolated": True,
+            "prompt_injection_filtered": sanitized_q["flagged_injection"],
+        },
+    }
 
 
 @app.get("/health")
@@ -316,7 +531,7 @@ def health_check() -> dict[str, Any]:
         "status": "ok",
         "version": __version__,
         "environment": SESSION_STORE.settings.app_env,
-        "supported_tcgs": [k for k in PLUGINS.keys() if k != "generic"],
+        "supported_tcgs": _supported_tcgs_list(),
         "services": _check_infrastructure(),
     }
 
@@ -466,7 +681,27 @@ def advance_duel_step(game_id: str) -> dict[str, Any]:
 
 
 @app.post("/api/v1/catalogs/{tcg_id}/sync")
-def sync_tcg_catalog(tcg_id: str, payload: SyncCatalogRequest) -> dict[str, Any]:
+def sync_tcg_catalog(
+    tcg_id: str,
+    payload: SyncCatalogRequest,
+    principal: AuthenticatedPrincipal | None = Depends(get_optional_principal),
+) -> dict[str, Any]:
+    if principal is not None and "admin" not in principal.roles:
+        raise HTTPException(
+            status_code=403,
+            detail="Solo un administrador ('admin') puede sincronizar o sobrescribir catálogos oficiales.",
+        )
+
+    try:
+        validate_catalog_sync_payload(
+            source_version=payload.source_version,
+            sets=payload.sets,
+            cards=payload.cards,
+            legality_rules=payload.legality_rules,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     key = tcg_id.strip().lower()
     cache_root = SESSION_STORE.settings.catalog_cache_dir
 
@@ -520,6 +755,32 @@ def _resolve_active_duel_for_ai(game_id: str) -> tuple[Any, list[Any]] | None:
     return (state, narration) if state is not None else None
 
 
+def _build_safe_deck_lab_ai_advice(tcg_id: str, question: str) -> dict[str, Any]:
+    AI_QUOTA_TRACKER.check_and_consume(f"deck_lab:{tcg_id}")
+    sanitized = sanitize_untrusted_prompt_text(question, field_name="goldfish_summary")
+    payload = build_assist_payload(
+        tcg_id=tcg_id,
+        format_id=None,
+        provider_name="byok-generic",
+        user_question=sanitized["sanitized_text"],
+        legality_overrides=None,
+    )
+    return {
+        **payload,
+        "prompt_security": {
+            "untrusted_input_isolated": True,
+            "prompt_injection_filtered": sanitized["flagged_injection"],
+        },
+    }
+
+
+app.include_router(
+    build_mcp_secure_router(
+        session_loader=_get_or_restore_session,
+        supported_tcgs_provider=_supported_tcgs_list,
+        quota_tracker=AI_QUOTA_TRACKER,
+    )
+)
 app.include_router(build_ai_router(session_resolver=_resolve_active_duel_for_ai))
 app.include_router(auth_router)
 app.include_router(social_router.router)
@@ -546,13 +807,7 @@ app.include_router(build_p2p_exchange_router(P2P_EXCHANGE_SERVICE))
 app.include_router(
     build_deck_lab_router(
         DECK_LAB_SERVICE,
-        ai_advisor=lambda tcg_id, q: build_assist_payload(
-            tcg_id=tcg_id,
-            format_id=None,
-            provider_name="byok-generic",
-            user_question=q,
-            legality_overrides=None,
-        ),        
+        ai_advisor=_build_safe_deck_lab_ai_advice,
     )
 )
 app.include_router(build_tournaments_router(TOURNAMENTS_SERVICE))

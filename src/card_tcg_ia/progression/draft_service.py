@@ -1,13 +1,23 @@
 from __future__ import annotations
 
 import copy
+import json
 import random
+import threading
 import uuid
 from collections import Counter
 from datetime import datetime, timezone
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
+
+from card_tcg_ia.api.idempotency import (
+    MAX_BANLIST_ITEMS,
+    MAX_CUBE_PAYLOAD_CARDS,
+    MAX_DECK_PAYLOAD_CARDS,
+    ensure_safe_card_list,
+    ensure_safe_string,
+)
 
 SupportedDraftTCG = Literal["duel_monsters", "pokemon", "magic", "generic"]
 DraftMode = Literal["booster_draft", "cube_draft", "sealed"]
@@ -186,8 +196,11 @@ def validate_deck_against_custom_ruleset(
     card_rarities: dict[str, str] | None = None,
     drafted_pool_cards: list[str] | None = None,
 ) -> dict[str, Any]:
+    clean_deck = ensure_safe_card_list(
+        deck_cards, field_name="deck_cards", max_items=MAX_DECK_PAYLOAD_CARDS
+    )
     violations: list[str] = []
-    total = len(deck_cards)
+    total = len(clean_deck)
 
     if total < ruleset.min_deck_size:
         violations.append(
@@ -203,7 +216,7 @@ def validate_deck_against_custom_ruleset(
     restricted_map = {k.strip().lower(): int(v) for k, v in ruleset.restricted_cards.items()}
     allowed_rarities = {r.strip().lower() for r in ruleset.allowed_rarities if r.strip()}
 
-    counts = Counter(deck_cards)
+    counts = Counter(clean_deck)
     max_copies = 1 if ruleset.singleton else ruleset.max_copies_per_card
 
     for card_id, qty in counts.items():
@@ -247,11 +260,12 @@ def validate_deck_against_custom_ruleset(
 class DraftAndFormatService:
     """
     Motor Multi-TCG para Formatos Personalizados, Cube, Booster Draft y Sealed
-    con persistencia best-effort en PostgreSQL 17 y respaldo en memoria.
+    protegido con RLock, transacciones PostgreSQL 17 FOR UPDATE y Fog of War por asiento.
     """
 
     def __init__(self, dsn: str | None = None) -> None:
         self._dsn = dsn
+        self._lock = threading.RLock()
         self._rulesets: dict[str, CustomRuleset] = {}
         self._rooms: dict[str, DraftRoom] = {}
         for tcg in ("duel_monsters", "pokemon", "magic"):
@@ -277,42 +291,57 @@ class DraftAndFormatService:
         prize_cards: int | None = None,
         created_by: str | None = None,
     ) -> CustomRuleset:
+        clean_name = ensure_safe_string(name, field_name="name", max_len=120)
+        clean_desc = ensure_safe_string(description, field_name="description", max_len=600)
         if max_deck_size < min_deck_size:
             raise ValueError("max_deck_size no puede ser menor que min_deck_size.")
+        if max_deck_size > MAX_DECK_PAYLOAD_CARDS:
+            raise ValueError(
+                f"max_deck_size no puede superar el tope de seguridad ({MAX_DECK_PAYLOAD_CARDS})."
+            )
 
-        ruleset = CustomRuleset(
-            ruleset_id=f"fmt-{tcg_id}-{uuid.uuid4().hex[:8]}",
-            tcg_id=tcg_id,
-            name=name,
-            description=description,
-            min_deck_size=min_deck_size,
-            max_deck_size=max_deck_size,
-            max_copies_per_card=1 if singleton else max_copies_per_card,
-            singleton=singleton,
-            allowed_rarities=allowed_rarities or [],
-            banned_cards=banned_cards or [],
-            restricted_cards=restricted_cards or {},
-            starting_life=starting_life,
-            prize_cards=prize_cards,
-            created_by=created_by,
+        clean_banned = ensure_safe_card_list(
+            banned_cards or [], field_name="banned_cards", max_items=MAX_BANLIST_ITEMS
         )
-        self._rulesets[ruleset.ruleset_id] = ruleset
-        self._persist_ruleset_db(ruleset)
-        return ruleset
+        if restricted_cards and len(restricted_cards) > MAX_BANLIST_ITEMS:
+            raise ValueError(f"restricted_cards excede el límite de {MAX_BANLIST_ITEMS} entradas.")
+
+        with self._lock:
+            ruleset = CustomRuleset(
+                ruleset_id=f"fmt-{tcg_id}-{uuid.uuid4().hex[:8]}",
+                tcg_id=tcg_id,
+                name=clean_name,
+                description=clean_desc,
+                min_deck_size=min_deck_size,
+                max_deck_size=max_deck_size,
+                max_copies_per_card=1 if singleton else max_copies_per_card,
+                singleton=singleton,
+                allowed_rarities=allowed_rarities or [],
+                banned_cards=clean_banned,
+                restricted_cards=restricted_cards or {},
+                starting_life=starting_life,
+                prize_cards=prize_cards,
+                created_by=created_by,
+            )
+            self._rulesets[ruleset.ruleset_id] = ruleset
+            self._persist_ruleset_db(ruleset)
+            return ruleset
 
     def list_rulesets(self, tcg_id: str | None = None) -> list[CustomRuleset]:
-        self._hydrate_rulesets_from_db()
-        items = list(self._rulesets.values())
+        with self._lock:
+            self._hydrate_rulesets_from_db()
+            items = list(self._rulesets.values())
         if tcg_id:
             key = tcg_id.strip().lower()
             items = [r for r in items if r.tcg_id == key]
         return sorted(items, key=lambda r: r.ruleset_id)
 
     def get_ruleset(self, ruleset_id: str) -> CustomRuleset | None:
-        if ruleset_id in self._rulesets:
-            return self._rulesets[ruleset_id]
-        self._hydrate_rulesets_from_db()
-        return self._rulesets.get(ruleset_id)
+        with self._lock:
+            if ruleset_id in self._rulesets:
+                return self._rulesets[ruleset_id]
+            self._hydrate_rulesets_from_db()
+            return self._rulesets.get(ruleset_id)
 
     # --- Draft / Cube / Sealed Rooms ---
 
@@ -329,127 +358,149 @@ class DraftAndFormatService:
         cube_cards: list[Any] | None = None,
         auto_fill_bots: bool = False,
     ) -> DraftRoom:
-        if ruleset_id is not None and self.get_ruleset(ruleset_id) is None:
-            raise KeyError(f"Ruleset '{ruleset_id}' no existe.")
-        effective_ruleset_id = ruleset_id or default_limited_ruleset_for_tcg(tcg_id).ruleset_id
+        clean_host = ensure_safe_string(host_user_id, field_name="host_user_id", max_len=64)
+        if cube_cards and len(cube_cards) > MAX_CUBE_PAYLOAD_CARDS:
+            raise ValueError(
+                f"cube_cards contiene {len(cube_cards)} elementos; el máximo permitido es {MAX_CUBE_PAYLOAD_CARDS}."
+            )
 
-        normalized_cube = self._normalize_card_entries(tcg_id, cube_cards)
-        room = DraftRoom(
-            room_id=f"draft-{tcg_id}-{uuid.uuid4().hex[:8]}",
-            tcg_id=tcg_id,
-            mode=mode,
-            status="waiting",
-            ruleset_id=effective_ruleset_id,
-            host_user_id=host_user_id,
-            max_seats=max_seats,
-            packs_per_player=packs_per_player,
-            pack_size=pack_size,
-            cube_pool=normalized_cube,
-            seats=[DraftSeat(seat_number=0, user_id=host_user_id, is_bot=False)],
-        )
+        with self._lock:
+            if ruleset_id is not None and self.get_ruleset(ruleset_id) is None:
+                raise KeyError(f"Ruleset '{ruleset_id}' no existe.")
+            effective_ruleset_id = (
+                ruleset_id or default_limited_ruleset_for_tcg(tcg_id).ruleset_id
+            )
 
-        if auto_fill_bots:
-            for seat_idx in range(1, max_seats):
-                room.seats.append(
-                    DraftSeat(
-                        seat_number=seat_idx,
-                        user_id=f"draft_bot_{seat_idx}",
-                        is_bot=True,
+            normalized_cube = self._normalize_card_entries(tcg_id, cube_cards)
+            room = DraftRoom(
+                room_id=f"draft-{tcg_id}-{uuid.uuid4().hex[:8]}",
+                tcg_id=tcg_id,
+                mode=mode,
+                status="waiting",
+                ruleset_id=effective_ruleset_id,
+                host_user_id=clean_host,
+                max_seats=max_seats,
+                packs_per_player=packs_per_player,
+                pack_size=pack_size,
+                cube_pool=normalized_cube,
+                seats=[DraftSeat(seat_number=0, user_id=clean_host, is_bot=False)],
+            )
+
+            if auto_fill_bots:
+                for seat_idx in range(1, max_seats):
+                    room.seats.append(
+                        DraftSeat(
+                            seat_number=seat_idx,
+                            user_id=f"draft_bot_{seat_idx}",
+                            is_bot=True,
+                        )
                     )
-                )
 
-        self._rooms[room.room_id] = room
-        self._persist_room_db(room)
-        return room
+            self._rooms[room.room_id] = room
+            self._persist_room_db(room)
+            return room
 
     def join_room(self, room_id: str, user_id: str, *, is_bot: bool = False) -> DraftRoom:
-        room = self.get_room(room_id)
-        if room is None:
-            raise KeyError(f"Sala '{room_id}' no encontrada.")
-        if room.status != "waiting":
-            raise ValueError("No puedes unirte a una sala que ya inició.")
-        if any(s.user_id == user_id for s in room.seats):
-            return room
-        if len(room.seats) >= room.max_seats:
-            raise ValueError("La sala ya alcanzó el máximo de asientos.")
+        clean_uid = ensure_safe_string(user_id, field_name="user_id", max_len=64)
+        with self._lock:
+            room = self.get_room(room_id)
+            if room is None:
+                raise KeyError(f"Sala '{room_id}' no encontrada.")
+            if room.status != "waiting":
+                raise ValueError("No puedes unirte a una sala que ya inició.")
+            if any(s.user_id == clean_uid for s in room.seats):
+                return room
+            if len(room.seats) >= room.max_seats:
+                raise ValueError("La sala ya alcanzó el máximo de asientos.")
 
-        next_seat = len(room.seats)
-        room.seats.append(DraftSeat(seat_number=next_seat, user_id=user_id, is_bot=is_bot))
-        self._persist_room_db(room)
-        return room
+            next_seat = len(room.seats)
+            room.seats.append(DraftSeat(seat_number=next_seat, user_id=clean_uid, is_bot=is_bot))
+            self._persist_room_db(room)
+            return room
 
     def start_room(self, room_id: str, *, rng_seed: int | None = None) -> DraftRoom:
-        room = self.get_room(room_id)
-        if room is None:
-            raise KeyError(f"Sala '{room_id}' no encontrada.")
-        if room.status != "waiting":
-            raise ValueError(f"La sala ya está en estado '{room.status}'.")
-        if len(room.seats) < 2:
-            raise ValueError("Se requieren al menos 2 participantes para iniciar la sala.")
+        with self._lock:
+            room = self.get_room(room_id)
+            if room is None:
+                raise KeyError(f"Sala '{room_id}' no encontrada.")
+            if room.status != "waiting":
+                raise ValueError(f"La sala ya está en estado '{room.status}'.")
+            if len(room.seats) < 2:
+                raise ValueError("Se requieren al menos 2 participantes para iniciar la sala.")
 
-        rng = random.Random(rng_seed)
-        base_pool = list(room.cube_pool) if room.cube_pool else list(DEFAULT_CUBE_POOLS[room.tcg_id])
-        needed = len(room.seats) * room.packs_per_player * room.pack_size
+            rng = random.Random(rng_seed)
+            base_pool = (
+                list(room.cube_pool) if room.cube_pool else list(DEFAULT_CUBE_POOLS[room.tcg_id])
+            )
+            needed = len(room.seats) * room.packs_per_player * room.pack_size
 
-        expanded_pool: list[dict[str, str]] = []
-        while len(expanded_pool) < needed:
-            chunk = copy.deepcopy(base_pool)
-            rng.shuffle(chunk)
-            expanded_pool.extend(chunk)
-        expanded_pool = expanded_pool[:needed]
+            expanded_pool: list[dict[str, str]] = []
+            while len(expanded_pool) < needed:
+                chunk = copy.deepcopy(base_pool)
+                rng.shuffle(chunk)
+                expanded_pool.extend(chunk)
+            expanded_pool = expanded_pool[:needed]
 
-        cursor = 0
-        if room.mode == "sealed":
-            cards_per_player = room.packs_per_player * room.pack_size
-            for seat in room.seats:
-                seat.drafted_pool = expanded_pool[cursor : cursor + cards_per_player]
-                seat.active_pack = []
-                cursor += cards_per_player
-            room.current_pack_number = room.packs_per_player
-            room.pick_number_in_pack = 0
-            room.status = "deckbuilding"
-        else:
-            unopened: dict[str, list[list[dict[str, str]]]] = {}
-            for seat in room.seats:
-                seat_packs: list[list[dict[str, str]]] = []
-                for _ in range(room.packs_per_player):
-                    seat_packs.append(expanded_pool[cursor : cursor + room.pack_size])
-                    cursor += room.pack_size
-                seat.active_pack = seat_packs[0]
-                unopened[str(seat.seat_number)] = seat_packs[1:]
-            room.unopened_packs = unopened
-            room.current_pack_number = 1
-            room.pick_number_in_pack = 1
-            room.status = "drafting"
-            self._auto_stage_bot_choices(room)
+            cursor = 0
+            if room.mode == "sealed":
+                cards_per_player = room.packs_per_player * room.pack_size
+                for seat in room.seats:
+                    seat.drafted_pool = expanded_pool[cursor : cursor + cards_per_player]
+                    seat.active_pack = []
+                    cursor += cards_per_player
+                room.current_pack_number = room.packs_per_player
+                room.pick_number_in_pack = 0
+                room.status = "deckbuilding"
+            else:
+                unopened: dict[str, list[list[dict[str, str]]]] = {}
+                for seat in room.seats:
+                    seat_packs: list[list[dict[str, str]]] = []
+                    for _ in range(room.packs_per_player):
+                        seat_packs.append(expanded_pool[cursor : cursor + room.pack_size])
+                        cursor += room.pack_size
+                    seat.active_pack = seat_packs[0]
+                    unopened[str(seat.seat_number)] = seat_packs[1:]
+                room.unopened_packs = unopened
+                room.current_pack_number = 1
+                room.pick_number_in_pack = 1
+                room.status = "drafting"
+                self._auto_stage_bot_choices(room)
 
-        self._persist_room_db(room)
-        return room
+            self._persist_room_db(room)
+            return room
 
     def make_pick(self, room_id: str, user_id: str, card_id: str) -> DraftRoom:
-        room = self.get_room(room_id)
-        if room is None:
-            raise KeyError(f"Sala '{room_id}' no encontrada.")
-        if room.status != "drafting":
-            raise ValueError(f"La sala no está en fase de picks (estado actual: '{room.status}').")
+        clean_uid = ensure_safe_string(user_id, field_name="user_id", max_len=64)
+        clean_cid = ensure_safe_string(card_id, field_name="card_id", max_len=120)
 
-        seat = next((s for s in room.seats if s.user_id == user_id), None)
-        if seat is None:
-            raise KeyError(f"El usuario '{user_id}' no ocupa un asiento en la sala.")
-        if seat.pending_choice is not None:
-            raise ValueError("Ya registraste tu pick para este turno; esperando al resto de la mesa.")
-        if not any(c["card_id"] == card_id for c in seat.active_pack):
-            raise ValueError(f"La carta '{card_id}' no está en tu sobre actual.")
+        with self._lock:
+            room = self.get_room(room_id)
+            if room is None:
+                raise KeyError(f"Sala '{room_id}' no encontrada.")
+            if room.status != "drafting":
+                raise ValueError(
+                    f"La sala no está en fase de picks (estado actual: '{room.status}')."
+                )
 
-        seat.pending_choice = card_id
-        self._auto_stage_bot_choices(room)
+            seat = next((s for s in room.seats if s.user_id == clean_uid), None)
+            if seat is None:
+                raise KeyError(f"El usuario '{clean_uid}' no ocupa un asiento en la sala.")
+            if seat.pending_choice is not None:
+                raise ValueError(
+                    "Ya registraste tu pick para este turno; esperando al resto de la mesa."
+                )
+            if not any(c["card_id"] == clean_cid for c in seat.active_pack):
+                raise ValueError(f"La carta '{clean_cid}' no está en tu sobre actual.")
 
-        # Si todos los asientos con cartas ya eligieron, se resuelve el paso simultáneo y rotan los sobres
-        if all((not s.active_pack) or (s.pending_choice is not None) for s in room.seats):
-            self._resolve_simultaneous_picks_and_pass(room)
+            seat.pending_choice = clean_cid
+            self._auto_stage_bot_choices(room)
 
-        self._persist_room_db(room)
-        return room
+            new_picks: list[DraftPickRecord] = []
+            if all((not s.active_pack) or (s.pending_choice is not None) for s in room.seats):
+                new_picks = self._resolve_simultaneous_picks_and_pass(room)
+
+            self._persist_room_db(room, new_picks=new_picks)
+            return room
 
     def submit_temporary_deck(
         self,
@@ -457,92 +508,108 @@ class DraftAndFormatService:
         user_id: str,
         deck_cards: list[str],
     ) -> dict[str, Any]:
-        room = self.get_room(room_id)
-        if room is None:
-            raise KeyError(f"Sala '{room_id}' no encontrada.")
-        if room.status not in {"deckbuilding", "completed"}:
-            raise ValueError("El draft aún no ha finalizado para registrar el mazo.")
-
-        seat = next((s for s in room.seats if s.user_id == user_id), None)
-        if seat is None:
-            raise KeyError(f"El usuario '{user_id}' no pertenece a la sala.")
-
-        ruleset = (
-            self.get_ruleset(room.ruleset_id)
-            if room.ruleset_id
-            else default_limited_ruleset_for_tcg(room.tcg_id)
-        ) or default_limited_ruleset_for_tcg(room.tcg_id)
-
-        pool_ids = [c["card_id"] for c in seat.drafted_pool]
-        rarity_map = {c["card_id"]: c.get("rarity", "common") for c in seat.drafted_pool}
-
-        validation = validate_deck_against_custom_ruleset(
-            ruleset=ruleset,
-            deck_cards=deck_cards,
-            card_rarities=rarity_map,
-            drafted_pool_cards=pool_ids,
+        clean_uid = ensure_safe_string(user_id, field_name="user_id", max_len=64)
+        clean_deck = ensure_safe_card_list(
+            deck_cards, field_name="deck_cards", max_items=MAX_DECK_PAYLOAD_CARDS
         )
-        if not validation["is_legal"]:
-            return validation
 
-        seat.submitted_deck = list(deck_cards)
-        if all(s.is_bot or s.submitted_deck is not None for s in room.seats):
-            room.status = "completed"
+        with self._lock:
+            room = self.get_room(room_id)
+            if room is None:
+                raise KeyError(f"Sala '{room_id}' no encontrada.")
+            if room.status not in {"deckbuilding", "completed"}:
+                raise ValueError("El draft aún no ha finalizado para registrar el mazo.")
 
-        self._persist_room_db(room)
-        return {
-            **validation,
-            "room_status": room.status,
-            "submitted_cards": len(deck_cards),
-        }
+            seat = next((s for s in room.seats if s.user_id == clean_uid), None)
+            if seat is None:
+                raise KeyError(f"El usuario '{clean_uid}' no pertenece a la sala.")
+
+            ruleset = (
+                self.get_ruleset(room.ruleset_id)
+                if room.ruleset_id
+                else default_limited_ruleset_for_tcg(room.tcg_id)
+            ) or default_limited_ruleset_for_tcg(room.tcg_id)
+
+            pool_ids = [c["card_id"] for c in seat.drafted_pool]
+            rarity_map = {c["card_id"]: c.get("rarity", "common") for c in seat.drafted_pool}
+
+            validation = validate_deck_against_custom_ruleset(
+                ruleset=ruleset,
+                deck_cards=clean_deck,
+                card_rarities=rarity_map,
+                drafted_pool_cards=pool_ids,
+            )
+            if not validation["is_legal"]:
+                return validation
+
+            seat.submitted_deck = list(clean_deck)
+            if all(s.is_bot or s.submitted_deck is not None for s in room.seats):
+                room.status = "completed"
+
+            self._persist_room_db(room)
+            return {
+                **validation,
+                "room_status": room.status,
+                "submitted_cards": len(clean_deck),
+            }
 
     def get_room(self, room_id: str) -> DraftRoom | None:
-        return self._rooms.get(room_id)
+        with self._lock:
+            return self._rooms.get(room_id)
 
-    def get_room_view(self, room_id: str, viewer_user_id: str | None = None) -> dict[str, Any]:
-        room = self.get_room(room_id)
-        if room is None:
-            raise KeyError(f"Sala '{room_id}' no encontrada.")
+    def get_room_view(
+        self,
+        room_id: str,
+        viewer_user_id: str | None = None,
+        *,
+        reveal_all: bool = False,
+    ) -> dict[str, Any]:
+        with self._lock:
+            room = self.get_room(room_id)
+            if room is None:
+                raise KeyError(f"Sala '{room_id}' no encontrada.")
 
-        pass_direction = (
-            "none"
-            if room.mode == "sealed"
-            else ("left" if room.current_pack_number % 2 == 1 else "right")
-        )
-
-        seats_view: list[dict[str, Any]] = []
-        for s in room.seats:
-            is_viewer = viewer_user_id == s.user_id
-            seats_view.append(
-                {
-                    "seat_number": s.seat_number,
-                    "user_id": s.user_id,
-                    "is_bot": s.is_bot,
-                    "has_picked_this_step": s.pending_choice is not None,
-                    "active_pack_count": len(s.active_pack),
-                    "active_pack": s.active_pack if (is_viewer or viewer_user_id is None) else [],
-                    "drafted_pool_count": len(s.drafted_pool),
-                    "drafted_pool": s.drafted_pool if (is_viewer or viewer_user_id is None) else [],
-                    "deck_submitted": s.submitted_deck is not None,
-                }
+            pass_direction = (
+                "none"
+                if room.mode == "sealed"
+                else ("left" if room.current_pack_number % 2 == 1 else "right")
             )
 
-        return {
-            "room_id": room.room_id,
-            "tcg_id": room.tcg_id,
-            "mode": room.mode,
-            "status": room.status,
-            "ruleset_id": room.ruleset_id,
-            "host_user_id": room.host_user_id,
-            "max_seats": room.max_seats,
-            "packs_per_player": room.packs_per_player,
-            "pack_size": room.pack_size,
-            "current_pack_number": room.current_pack_number,
-            "pick_number_in_pack": room.pick_number_in_pack,
-            "pass_direction": pass_direction,
-            "seats": seats_view,
-            "total_picks_recorded": len(room.picks_history),
-        }
+            seats_view: list[dict[str, Any]] = []
+            for s in room.seats:
+                can_see_private = reveal_all or (
+                    viewer_user_id is not None and viewer_user_id == s.user_id
+                )
+                seats_view.append(
+                    {
+                        "seat_number": s.seat_number,
+                        "user_id": s.user_id,
+                        "is_bot": s.is_bot,
+                        "has_picked_this_step": s.pending_choice is not None,
+                        "active_pack_count": len(s.active_pack),
+                        "active_pack": list(s.active_pack) if can_see_private else [],
+                        "drafted_pool_count": len(s.drafted_pool),
+                        "drafted_pool": list(s.drafted_pool) if can_see_private else [],
+                        "deck_submitted": s.submitted_deck is not None,
+                    }
+                )
+
+            return {
+                "room_id": room.room_id,
+                "tcg_id": room.tcg_id,
+                "mode": room.mode,
+                "status": room.status,
+                "ruleset_id": room.ruleset_id,
+                "host_user_id": room.host_user_id,
+                "max_seats": room.max_seats,
+                "packs_per_player": room.packs_per_player,
+                "pack_size": room.pack_size,
+                "current_pack_number": room.current_pack_number,
+                "pick_number_in_pack": room.pick_number_in_pack,
+                "pass_direction": pass_direction,
+                "seats": seats_view,
+                "total_picks_recorded": len(room.picks_history),
+            }
 
     # --- Internals ---
 
@@ -552,16 +619,20 @@ class DraftAndFormatService:
         if not raw_cards:
             return []
         normalized: list[dict[str, str]] = []
-        for item in raw_cards:
+        for idx, item in enumerate(raw_cards):
             if isinstance(item, str):
-                normalized.append({"card_id": item, "rarity": "common"})
+                cid = ensure_safe_string(item, field_name=f"cube_cards[{idx}]", max_len=120)
+                normalized.append({"card_id": cid, "rarity": "common"})
             elif isinstance(item, dict) and item.get("card_id"):
-                normalized.append(
-                    {
-                        "card_id": str(item["card_id"]),
-                        "rarity": str(item.get("rarity", "common")),
-                    }
+                cid = ensure_safe_string(
+                    str(item["card_id"]), field_name=f"cube_cards[{idx}].card_id", max_len=120
                 )
+                rar = ensure_safe_string(
+                    str(item.get("rarity", "common")),
+                    field_name=f"cube_cards[{idx}].rarity",
+                    max_len=32,
+                )
+                normalized.append({"card_id": cid, "rarity": rar})
         return normalized
 
     def _auto_stage_bot_choices(self, room: DraftRoom) -> None:
@@ -569,7 +640,8 @@ class DraftAndFormatService:
             if seat.is_bot and seat.active_pack and seat.pending_choice is None:
                 seat.pending_choice = seat.active_pack[0]["card_id"]
 
-    def _resolve_simultaneous_picks_and_pass(self, room: DraftRoom) -> None:
+    def _resolve_simultaneous_picks_and_pass(self, room: DraftRoom) -> list[DraftPickRecord]:
+        new_picks: list[DraftPickRecord] = []
         for seat in room.seats:
             if not seat.active_pack or seat.pending_choice is None:
                 continue
@@ -591,22 +663,19 @@ class DraftAndFormatService:
                 card_id=picked_card["card_id"],
             )
             room.picks_history.append(rec)
-            self._persist_pick_db(rec)
+            new_picks.append(rec)
 
-        # ¿Quedan cartas en los sobres actuales?
         if any(len(s.active_pack) > 0 for s in room.seats):
             n = len(room.seats)
             current_packs = [s.active_pack for s in room.seats]
-            # Pack impar -> pasa a la izquierda (+1); pack par -> pasa a la derecha (-1)
             step = 1 if (room.current_pack_number % 2 == 1) else -1
             for i, seat in enumerate(room.seats):
                 source_idx = (i - step) % n
                 seat.active_pack = current_packs[source_idx]
             room.pick_number_in_pack += 1
             self._auto_stage_bot_choices(room)
-            return
+            return new_picks
 
-        # Sobre agotado: abrir siguiente sobre o pasar a deckbuilding
         if room.current_pack_number < room.packs_per_player:
             room.current_pack_number += 1
             room.pick_number_in_pack = 1
@@ -618,13 +687,14 @@ class DraftAndFormatService:
             room.pick_number_in_pack = 0
             room.status = "deckbuilding"
 
-    # --- Persistencia PostgreSQL 17 (best-effort) ---
+        return new_picks
+
+    # --- Transacciones PostgreSQL 17 con SELECT ... FOR UPDATE ---
 
     def _persist_ruleset_db(self, ruleset: CustomRuleset) -> None:
         if not self._dsn:
             return
         try:
-            import json
             import psycopg
 
             with psycopg.connect(self._dsn, connect_timeout=2) as conn:
@@ -695,21 +765,32 @@ class DraftAndFormatService:
                                 starting_life=row[11],
                                 prize_cards=row[12],
                                 created_by=row[13],
-                                created_at=row[14].isoformat() if hasattr(row[14], "isoformat") else str(row[14]),
+                                created_at=row[14].isoformat()
+                                if hasattr(row[14], "isoformat")
+                                else str(row[14]),
                             )
         except Exception:
             return
 
-    def _persist_room_db(self, room: DraftRoom) -> None:
+    def _persist_room_db(
+        self, room: DraftRoom, *, new_picks: list[DraftPickRecord] | None = None
+    ) -> None:
         if not self._dsn:
             return
         try:
-            import json
             import psycopg
 
-            ruleset_ref = room.ruleset_id if (room.ruleset_id and not room.ruleset_id.startswith("preset-")) else None
+            ruleset_ref = (
+                room.ruleset_id
+                if (room.ruleset_id and not room.ruleset_id.startswith("preset-"))
+                else None
+            )
             with psycopg.connect(self._dsn, connect_timeout=2) as conn:
                 with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT status FROM draft_rooms WHERE room_id = %s FOR UPDATE",
+                        (room.room_id,),
+                    )
                     cur.execute(
                         """
                         INSERT INTO draft_rooms (
@@ -740,7 +821,7 @@ class DraftAndFormatService:
                             json.dumps(room.unopened_packs),
                         ),
                     )
-                    for seat in room.seats:
+                    for seat in sorted(room.seats, key=lambda s: s.seat_number):
                         cur.execute(
                             """
                             INSERT INTO draft_seats (
@@ -762,37 +843,28 @@ class DraftAndFormatService:
                                 json.dumps(seat.active_pack),
                                 seat.pending_choice,
                                 json.dumps(seat.drafted_pool),
-                                json.dumps(seat.submitted_deck) if seat.submitted_deck is not None else None,
+                                json.dumps(seat.submitted_deck)
+                                if seat.submitted_deck is not None
+                                else None,
                             ),
                         )
-                conn.commit()
-        except Exception:
-            return
-
-    def _persist_pick_db(self, pick: DraftPickRecord) -> None:
-        if not self._dsn:
-            return
-        try:
-            import psycopg
-
-            with psycopg.connect(self._dsn, connect_timeout=2) as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        INSERT INTO draft_picks (
-                            room_id, user_id, seat_number, pack_number, pick_number, card_id
+                    for pick in new_picks or []:
+                        cur.execute(
+                            """
+                            INSERT INTO draft_picks (
+                                room_id, user_id, seat_number, pack_number, pick_number, card_id
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s)
+                            """,
+                            (
+                                pick.room_id,
+                                pick.user_id,
+                                pick.seat_number,
+                                pick.pack_number,
+                                pick.pick_number,
+                                pick.card_id,
+                            ),
                         )
-                        VALUES (%s, %s, %s, %s, %s, %s)
-                        """,
-                        (
-                            pick.room_id,
-                            pick.user_id,
-                            pick.seat_number,
-                            pick.pack_number,
-                            pick.pick_number,
-                            pick.card_id,
-                        ),
-                    )
                 conn.commit()
         except Exception:
             return

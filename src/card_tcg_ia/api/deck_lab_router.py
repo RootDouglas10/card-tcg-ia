@@ -5,6 +5,7 @@ from typing import Any, Callable
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from card_tcg_ia.api.idempotency import MAX_DECK_PAYLOAD_CARDS, ensure_safe_string
 from card_tcg_ia.progression.deck_lab import (
     DeckCardSpec,
     DeckLaboratoryService,
@@ -20,22 +21,34 @@ class HypergeometricBatchRequest(BaseModel):
 
 class AnalyzeDeckRequest(BaseModel):
     tcg_id: SupportedLabTCG
-    cards: list[DeckCardSpec] = Field(min_length=1)
+    cards: list[DeckCardSpec] = Field(min_length=1, max_length=120)
     going_first: bool = True
     enable_mulligan: bool = True
     iterations: int = Field(default=1000, ge=100, le=5000)
     rng_seed: int | None = 42
-    custom_targets: list[TargetGroupSpec] = Field(default_factory=list)
+    custom_targets: list[TargetGroupSpec] = Field(default_factory=list, max_length=25)
 
 
 class GoldfishSimulationRequest(BaseModel):
     tcg_id: SupportedLabTCG
-    cards: list[DeckCardSpec] = Field(min_length=1)
+    cards: list[DeckCardSpec] = Field(min_length=1, max_length=120)
     turns: int = Field(default=3, ge=1, le=5)
     going_first: bool = True
     enable_mulligan: bool = True
     rng_seed: int | None = 42
     include_copilot_advice: bool = False
+
+
+def _validate_deck_specs_bounds(specs: list[DeckCardSpec]) -> None:
+    total_expanded = 0
+    for idx, spec in enumerate(specs):
+        ensure_safe_string(spec.card_id, field_name=f"cards[{idx}].card_id", max_len=120)
+        ensure_safe_string(spec.role, field_name=f"cards[{idx}].role", max_len=32)
+        total_expanded += spec.quantity
+    if total_expanded > MAX_DECK_PAYLOAD_CARDS:
+        raise ValueError(
+            f"El mazo expandido suma {total_expanded} cartas; el máximo permitido por simulación es {MAX_DECK_PAYLOAD_CARDS}."
+        )
 
 
 def build_deck_lab_router(
@@ -49,6 +62,8 @@ def build_deck_lab_router(
         payload: HypergeometricBatchRequest,
     ) -> dict[str, Any]:
         try:
+            for idx, q in enumerate(payload.queries):
+                ensure_safe_string(q.label, field_name=f"queries[{idx}].label", max_len=80)
             results = deck_lab_service.evaluate_hypergeometric_batch(payload.queries)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -57,6 +72,7 @@ def build_deck_lab_router(
     @router.post("/analyze")
     def analyze_deck_consistency(payload: AnalyzeDeckRequest) -> dict[str, Any]:
         try:
+            _validate_deck_specs_bounds(payload.cards)
             return deck_lab_service.analyze_deck(
                 tcg_id=payload.tcg_id,
                 cards=payload.cards,
@@ -72,6 +88,7 @@ def build_deck_lab_router(
     @router.post("/goldfish")
     def run_goldfish_opening_turns(payload: GoldfishSimulationRequest) -> dict[str, Any]:
         try:
+            _validate_deck_specs_bounds(payload.cards)
             sim = deck_lab_service.run_goldfish_simulation(
                 tcg_id=payload.tcg_id,
                 cards=payload.cards,

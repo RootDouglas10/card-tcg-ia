@@ -1,11 +1,20 @@
 from __future__ import annotations
 
+import json
+import threading
 import uuid
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
+
+from card_tcg_ia.api.idempotency import (
+    MAX_BUNDLE_DISTINCT_ITEMS,
+    MAX_DECK_PAYLOAD_CARDS,
+    ensure_safe_card_list,
+    ensure_safe_string,
+)
 
 SupportedExchangeTCG = Literal["duel_monsters", "pokemon", "magic", "generic"]
 TradeOfferStatus = Literal["pending", "accepted", "cancelled", "rejected", "expired"]
@@ -91,11 +100,12 @@ def _rarity_score(rarity: str) -> int:
 class P2PExchangeService:
     """
     Motor Multi-TCG de intercambio P2P con Escrow y préstamo temporal de mazos.
-    Mantiene consistencia atómica en memoria y sincroniza con PostgreSQL 17.
+    Protegido contra condiciones de carrera mediante RLock y transacciones PostgreSQL 17 FOR UPDATE.
     """
 
     def __init__(self, dsn: str | None = None) -> None:
         self._dsn = dsn
+        self._lock = threading.RLock()
         self._inventories: dict[tuple[str, str, str], InventoryEntry] = {}
         self._offers: dict[str, TradeOffer] = {}
         self._loans: dict[str, DeckLoanRecord] = {}
@@ -109,36 +119,47 @@ class P2PExchangeService:
         tcg_id: SupportedExchangeTCG,
         cards: list[CardBundleItem],
     ) -> list[dict[str, Any]]:
-        updated: list[InventoryEntry] = []
-        for item in cards:
-            key = (user_id, tcg_id, item.card_id)
-            existing = self._inventories.get(key)
-            locked = existing.locked_qty if existing else 0
-            if item.quantity < locked:
-                raise ValueError(
-                    f"No puedes fijar '{item.card_id}' en {item.quantity} copias porque "
-                    f"tienes {locked} bloqueadas en escrow o préstamo activo."
-                )
-            entry = InventoryEntry(
-                user_id=user_id,
-                tcg_id=tcg_id,
-                card_id=item.card_id,
-                rarity=item.rarity.strip().lower(),
-                owned_qty=item.quantity,
-                locked_qty=locked,
+        clean_user = ensure_safe_string(user_id, field_name="user_id", max_len=64)
+        if len(cards) > MAX_BUNDLE_DISTINCT_ITEMS:
+            raise ValueError(
+                f"No se pueden actualizar más de {MAX_BUNDLE_DISTINCT_ITEMS} entradas distintas por lote."
             )
-            self._inventories[key] = entry
-            self._persist_inventory_db(entry)
-            updated.append(entry)
-        return [self._serialize_inventory(e) for e in updated]
+
+        with self._lock:
+            updated: list[InventoryEntry] = []
+            for item in cards:
+                clean_cid = ensure_safe_string(item.card_id, field_name="card_id", max_len=120)
+                clean_rarity = ensure_safe_string(item.rarity, field_name="rarity", max_len=32).lower()
+                key = (clean_user, tcg_id, clean_cid)
+                existing = self._inventories.get(key)
+                locked = existing.locked_qty if existing else 0
+                if item.quantity < locked:
+                    raise ValueError(
+                        f"No puedes fijar '{clean_cid}' en {item.quantity} copias porque "
+                        f"tienes {locked} bloqueadas en escrow o préstamo activo."
+                    )
+                entry = InventoryEntry(
+                    user_id=clean_user,
+                    tcg_id=tcg_id,
+                    card_id=clean_cid,
+                    rarity=clean_rarity,
+                    owned_qty=item.quantity,
+                    locked_qty=locked,
+                )
+                self._inventories[key] = entry
+                updated.append(entry)
+
+            self._persist_entries_atomic_db(updated)
+            return [self._serialize_inventory(e) for e in updated]
 
     def list_user_inventory(self, user_id: str, tcg_id: str) -> list[dict[str, Any]]:
         key_tcg = tcg_id.strip().lower()
-        entries = [
-            self._serialize_inventory(e)
-            for (uid, tid, _), e in self._inventories.items()
-            if uid == user_id and tid == key_tcg and e.owned_qty > 0
-        ]
+        with self._lock:
+            entries = [
+                self._serialize_inventory(e)
+                for (uid, tid, _), e in self._inventories.items()
+                if uid == user_id and tid == key_tcg and e.owned_qty > 0
+            ]
         return sorted(entries, key=lambda x: x["card_id"])
 
     # --- Intercambio P2P con Escrow ---
@@ -155,74 +176,85 @@ class P2PExchangeService:
         expires_in_hours: int = 48,
         note: str = "",
     ) -> TradeOffer:
-        if proposer_user_id == recipient_user_id:
+        clean_prop = ensure_safe_string(proposer_user_id, field_name="proposer_user_id", max_len=64)
+        clean_rec = ensure_safe_string(recipient_user_id, field_name="recipient_user_id", max_len=64)
+        clean_note = ensure_safe_string(note, field_name="note", max_len=240)
+
+        if clean_prop == clean_rec:
             raise ValueError("No puedes enviarte una oferta de intercambio a ti mismo.")
         if not offered_cards or not requested_cards:
             raise ValueError("La oferta debe incluir cartas ofrecidas y cartas solicitadas.")
+        if (
+            len(offered_cards) > MAX_BUNDLE_DISTINCT_ITEMS
+            or len(requested_cards) > MAX_BUNDLE_DISTINCT_ITEMS
+        ):
+            raise ValueError(
+                f"Cada lado de la oferta admite hasta {MAX_BUNDLE_DISTINCT_ITEMS} entradas."
+            )
         if not (1 <= expires_in_hours <= 168):
             raise ValueError("expires_in_hours debe estar entre 1 y 168 horas.")
 
-        self.sweep_expired()
+        with self._lock:
+            self.sweep_expired()
 
-        offered_merged = self._consolidate_bundle(offered_cards)
-        requested_merged = self._consolidate_bundle(requested_cards)
+            offered_merged = self._consolidate_bundle(offered_cards)
+            requested_merged = self._consolidate_bundle(requested_cards)
 
-        # Verificar copias libres del proponente y tomar la rareza real registrada
-        resolved_offered: list[CardBundleItem] = []
-        for item in offered_merged:
-            inv = self._inventories.get((proposer_user_id, tcg_id, item.card_id))
-            if inv is None or inv.available_qty < item.quantity:
-                avail = inv.available_qty if inv else 0
-                raise ValueError(
-                    f"Copias disponibles insuficientes para '{item.card_id}' "
-                    f"(requeridas: {item.quantity}, libres: {avail})."
+            resolved_offered: list[CardBundleItem] = []
+            for item in offered_merged:
+                inv = self._inventories.get((clean_prop, tcg_id, item.card_id))
+                if inv is None or inv.available_qty < item.quantity:
+                    avail = inv.available_qty if inv else 0
+                    raise ValueError(
+                        f"Copias disponibles insuficientes para '{item.card_id}' "
+                        f"(requeridas: {item.quantity}, libres: {avail})."
+                    )
+                resolved_offered.append(
+                    CardBundleItem(
+                        card_id=item.card_id,
+                        quantity=item.quantity,
+                        rarity=inv.rarity,
+                    )
                 )
-            resolved_offered.append(
-                CardBundleItem(
-                    card_id=item.card_id,
-                    quantity=item.quantity,
-                    rarity=inv.rarity,
+
+            resolved_requested: list[CardBundleItem] = []
+            for item in requested_merged:
+                rec_inv = self._inventories.get((clean_rec, tcg_id, item.card_id))
+                actual_rarity = rec_inv.rarity if rec_inv is not None else item.rarity.strip().lower()
+                resolved_requested.append(
+                    CardBundleItem(
+                        card_id=item.card_id,
+                        quantity=item.quantity,
+                        rarity=actual_rarity,
+                    )
                 )
+
+            if enforce_rarity_parity:
+                self._validate_rarity_parity(resolved_offered, resolved_requested)
+
+            locked_entries: list[InventoryEntry] = []
+            for item in resolved_offered:
+                inv = self._inventories[(clean_prop, tcg_id, item.card_id)]
+                inv.locked_qty += item.quantity
+                locked_entries.append(inv)
+
+            now = _utc_now()
+            offer = TradeOffer(
+                offer_id=f"trd-{tcg_id}-{uuid.uuid4().hex[:8]}",
+                tcg_id=tcg_id,
+                proposer_user_id=clean_prop,
+                recipient_user_id=clean_rec,
+                offered_cards=resolved_offered,
+                requested_cards=resolved_requested,
+                enforce_rarity_parity=enforce_rarity_parity,
+                status="pending",
+                note=clean_note,
+                created_at=now.isoformat(),
+                expires_at=(now + timedelta(hours=expires_in_hours)).isoformat(),
             )
-
-        resolved_requested: list[CardBundleItem] = []
-        for item in requested_merged:
-            rec_inv = self._inventories.get((recipient_user_id, tcg_id, item.card_id))
-            actual_rarity = rec_inv.rarity if rec_inv is not None else item.rarity.strip().lower()
-            resolved_requested.append(
-                CardBundleItem(
-                    card_id=item.card_id,
-                    quantity=item.quantity,
-                    rarity=actual_rarity,
-                )
-            )
-
-        if enforce_rarity_parity:
-            self._validate_rarity_parity(resolved_offered, resolved_requested)
-
-        # Bloquear cartas en Escrow
-        for item in resolved_offered:
-            inv = self._inventories[(proposer_user_id, tcg_id, item.card_id)]
-            inv.locked_qty += item.quantity
-            self._persist_inventory_db(inv)
-
-        now = _utc_now()
-        offer = TradeOffer(
-            offer_id=f"trd-{tcg_id}-{uuid.uuid4().hex[:8]}",
-            tcg_id=tcg_id,
-            proposer_user_id=proposer_user_id,
-            recipient_user_id=recipient_user_id,
-            offered_cards=resolved_offered,
-            requested_cards=resolved_requested,
-            enforce_rarity_parity=enforce_rarity_parity,
-            status="pending",
-            note=note,
-            created_at=now.isoformat(),
-            expires_at=(now + timedelta(hours=expires_in_hours)).isoformat(),
-        )
-        self._offers[offer.offer_id] = offer
-        self._persist_offer_db(offer)
-        return offer
+            self._offers[offer.offer_id] = offer
+            self._persist_offer_and_entries_atomic_db(offer, locked_entries)
+            return offer
 
     def accept_trade_offer(
         self,
@@ -231,88 +263,94 @@ class P2PExchangeService:
         acting_user_id: str,
         as_of_iso: str | None = None,
     ) -> TradeOffer:
-        self.sweep_expired(as_of_iso=as_of_iso)
-        offer = self._offers.get(offer_id)
-        if offer is None:
-            raise KeyError(f"Oferta '{offer_id}' no encontrada.")
-        if offer.status != "pending":
-            raise ValueError(f"La oferta no puede aceptarse en estado '{offer.status}'.")
-        if acting_user_id != offer.recipient_user_id:
-            raise ValueError("Solo el destinatario de la oferta puede aceptarla.")
+        clean_actor = ensure_safe_string(acting_user_id, field_name="acting_user_id", max_len=64)
 
-        # Validar copias libres del destinatario antes de mutar
-        for req in offer.requested_cards:
-            rec_inv = self._inventories.get((offer.recipient_user_id, offer.tcg_id, req.card_id))
-            if rec_inv is None or rec_inv.available_qty < req.quantity:
-                avail = rec_inv.available_qty if rec_inv else 0
-                raise ValueError(
-                    f"El destinatario no tiene copias libres suficientes de '{req.card_id}' "
-                    f"(requeridas: {req.quantity}, libres: {avail})."
+        with self._lock:
+            self.sweep_expired(as_of_iso=as_of_iso)
+            offer = self._offers.get(offer_id)
+            if offer is None:
+                raise KeyError(f"Oferta '{offer_id}' no encontrada.")
+            if offer.status != "pending":
+                raise ValueError(f"La oferta no puede aceptarse en estado '{offer.status}'.")
+            if clean_actor != offer.recipient_user_id:
+                raise ValueError("Solo el destinatario de la oferta puede aceptarla.")
+
+            for req in offer.requested_cards:
+                rec_inv = self._inventories.get(
+                    (offer.recipient_user_id, offer.tcg_id, req.card_id)
                 )
+                if rec_inv is None or rec_inv.available_qty < req.quantity:
+                    avail = rec_inv.available_qty if rec_inv else 0
+                    raise ValueError(
+                        f"El destinatario no tiene copias libres suficientes de '{req.card_id}' "
+                        f"(requeridas: {req.quantity}, libres: {avail})."
+                    )
 
-        if offer.enforce_rarity_parity:
-            refreshed_req = [
-                CardBundleItem(
-                    card_id=r.card_id,
-                    quantity=r.quantity,
-                    rarity=self._inventories[(offer.recipient_user_id, offer.tcg_id, r.card_id)].rarity,
-                )
-                for r in offer.requested_cards
-            ]
-            self._validate_rarity_parity(offer.offered_cards, refreshed_req)
+            if offer.enforce_rarity_parity:
+                refreshed_req = [
+                    CardBundleItem(
+                        card_id=r.card_id,
+                        quantity=r.quantity,
+                        rarity=self._inventories[
+                            (offer.recipient_user_id, offer.tcg_id, r.card_id)
+                        ].rarity,
+                    )
+                    for r in offer.requested_cards
+                ]
+                self._validate_rarity_parity(offer.offered_cards, refreshed_req)
 
-        # Swap atómico: liberar escrow del proponente y cruzar titularidad
-        touched_entries: list[InventoryEntry] = []
+            touched_map: dict[tuple[str, str, str], InventoryEntry] = {}
 
-        for off in offer.offered_cards:
-            prop_inv = self._inventories[(offer.proposer_user_id, offer.tcg_id, off.card_id)]
-            prop_inv.locked_qty -= off.quantity
-            prop_inv.owned_qty -= off.quantity
-            touched_entries.append(prop_inv)
+            for off in offer.offered_cards:
+                prop_key = (offer.proposer_user_id, offer.tcg_id, off.card_id)
+                prop_inv = self._inventories[prop_key]
+                prop_inv.locked_qty -= off.quantity
+                prop_inv.owned_qty -= off.quantity
+                touched_map[prop_key] = prop_inv
 
-            rec_key = (offer.recipient_user_id, offer.tcg_id, off.card_id)
-            rec_inv = self._inventories.get(rec_key)
-            if rec_inv is None:
-                rec_inv = InventoryEntry(
-                    user_id=offer.recipient_user_id,
-                    tcg_id=offer.tcg_id,
-                    card_id=off.card_id,
-                    rarity=off.rarity,
-                    owned_qty=0,
-                    locked_qty=0,
-                )
-                self._inventories[rec_key] = rec_inv
-            rec_inv.owned_qty += off.quantity
-            touched_entries.append(rec_inv)
+                rec_key = (offer.recipient_user_id, offer.tcg_id, off.card_id)
+                rec_inv = self._inventories.get(rec_key)
+                if rec_inv is None:
+                    rec_inv = InventoryEntry(
+                        user_id=offer.recipient_user_id,
+                        tcg_id=offer.tcg_id,
+                        card_id=off.card_id,
+                        rarity=off.rarity,
+                        owned_qty=0,
+                        locked_qty=0,
+                    )
+                    self._inventories[rec_key] = rec_inv
+                rec_inv.owned_qty += off.quantity
+                touched_map[rec_key] = rec_inv
 
-        for req in offer.requested_cards:
-            rec_inv = self._inventories[(offer.recipient_user_id, offer.tcg_id, req.card_id)]
-            actual_rarity = rec_inv.rarity
-            rec_inv.owned_qty -= req.quantity
-            touched_entries.append(rec_inv)
+            for req in offer.requested_cards:
+                rec_key = (offer.recipient_user_id, offer.tcg_id, req.card_id)
+                rec_inv = self._inventories[rec_key]
+                actual_rarity = rec_inv.rarity
+                rec_inv.owned_qty -= req.quantity
+                touched_map[rec_key] = rec_inv
 
-            prop_key = (offer.proposer_user_id, offer.tcg_id, req.card_id)
-            prop_inv = self._inventories.get(prop_key)
-            if prop_inv is None:
-                prop_inv = InventoryEntry(
-                    user_id=offer.proposer_user_id,
-                    tcg_id=offer.tcg_id,
-                    card_id=req.card_id,
-                    rarity=actual_rarity,
-                    owned_qty=0,
-                    locked_qty=0,
-                )
-                self._inventories[prop_key] = prop_inv
-            prop_inv.owned_qty += req.quantity
-            touched_entries.append(prop_inv)
+                prop_key = (offer.proposer_user_id, offer.tcg_id, req.card_id)
+                prop_inv = self._inventories.get(prop_key)
+                if prop_inv is None:
+                    prop_inv = InventoryEntry(
+                        user_id=offer.proposer_user_id,
+                        tcg_id=offer.tcg_id,
+                        card_id=req.card_id,
+                        rarity=actual_rarity,
+                        owned_qty=0,
+                        locked_qty=0,
+                    )
+                    self._inventories[prop_key] = prop_inv
+                prop_inv.owned_qty += req.quantity
+                touched_map[prop_key] = prop_inv
 
-        offer.status = "accepted"
-        offer.resolved_at = _utc_now(as_of_iso).isoformat()
+            offer.status = "accepted"
+            offer.resolved_at = _utc_now(as_of_iso).isoformat()
 
-        for entry in touched_entries:
-            self._persist_inventory_db(entry)
-        self._persist_offer_db(offer)
-        return offer
+            ordered_entries = [touched_map[k] for k in sorted(touched_map.keys())]
+            self._persist_offer_and_entries_atomic_db(offer, ordered_entries)
+            return offer
 
     def cancel_or_reject_trade_offer(
         self,
@@ -321,23 +359,26 @@ class P2PExchangeService:
         acting_user_id: str,
         action: Literal["cancel", "reject"],
     ) -> TradeOffer:
-        self.sweep_expired()
-        offer = self._offers.get(offer_id)
-        if offer is None:
-            raise KeyError(f"Oferta '{offer_id}' no encontrada.")
-        if offer.status != "pending":
-            raise ValueError(f"La oferta ya se encuentra en estado '{offer.status}'.")
+        clean_actor = ensure_safe_string(acting_user_id, field_name="acting_user_id", max_len=64)
 
-        if action == "cancel" and acting_user_id != offer.proposer_user_id:
-            raise ValueError("Solo quien propuso la oferta puede cancelarla.")
-        if action == "reject" and acting_user_id != offer.recipient_user_id:
-            raise ValueError("Solo el destinatario puede rechazar la oferta.")
+        with self._lock:
+            self.sweep_expired()
+            offer = self._offers.get(offer_id)
+            if offer is None:
+                raise KeyError(f"Oferta '{offer_id}' no encontrada.")
+            if offer.status != "pending":
+                raise ValueError(f"La oferta ya se encuentra en estado '{offer.status}'.")
 
-        self._release_offer_escrow(offer)
-        offer.status = "cancelled" if action == "cancel" else "rejected"
-        offer.resolved_at = _utc_now().isoformat()
-        self._persist_offer_db(offer)
-        return offer
+            if action == "cancel" and clean_actor != offer.proposer_user_id:
+                raise ValueError("Solo quien propuso la oferta puede cancelarla.")
+            if action == "reject" and clean_actor != offer.recipient_user_id:
+                raise ValueError("Solo el destinatario puede rechazar la oferta.")
+
+            released_entries = self._release_offer_escrow_in_mem(offer)
+            offer.status = "cancelled" if action == "cancel" else "rejected"
+            offer.resolved_at = _utc_now().isoformat()
+            self._persist_offer_and_entries_atomic_db(offer, released_entries)
+            return offer
 
     def list_trade_offers(
         self,
@@ -346,8 +387,9 @@ class P2PExchangeService:
         tcg_id: str | None = None,
         status: str | None = None,
     ) -> list[TradeOffer]:
-        self.sweep_expired()
-        items = list(self._offers.values())
+        with self._lock:
+            self.sweep_expired()
+            items = list(self._offers.values())
         if user_id:
             items = [
                 o for o in items if user_id in {o.proposer_user_id, o.recipient_user_id}
@@ -373,14 +415,26 @@ class P2PExchangeService:
         duration_hours: int = 48,
         allowed_contexts: list[str] | None = None,
     ) -> DeckLoanRecord:
-        if owner_user_id == borrower_user_id:
+        clean_owner = ensure_safe_string(owner_user_id, field_name="owner_user_id", max_len=64)
+        clean_borrower = ensure_safe_string(
+            borrower_user_id, field_name="borrower_user_id", max_len=64
+        )
+        clean_deck_name = ensure_safe_string(deck_name, field_name="deck_name", max_len=120)
+        clean_cards = ensure_safe_card_list(
+            deck_cards, field_name="deck_cards", max_items=MAX_DECK_PAYLOAD_CARDS
+        )
+
+        if clean_owner == clean_borrower:
             raise ValueError("No puedes prestarte un mazo a ti mismo.")
-        if not deck_cards:
+        if not clean_cards:
             raise ValueError("El mazo a prestar no puede estar vacío.")
         if not (1 <= duration_hours <= 168):
             raise ValueError("La duración del préstamo debe estar entre 1 y 168 horas.")
 
-        contexts = [c.strip().lower() for c in (allowed_contexts or ["friendly", "private_room", "casual_ai"])]
+        contexts = [
+            ensure_safe_string(c, field_name="allowed_context", max_len=32).lower()
+            for c in (allowed_contexts or ["friendly", "private_room", "casual_ai"])
+        ]
         invalid_ctx = [c for c in contexts if c not in ALLOWED_LOAN_CONTEXTS]
         if invalid_ctx:
             raise ValueError(
@@ -388,41 +442,42 @@ class P2PExchangeService:
                 f"contextos no permitidos: {invalid_ctx}."
             )
 
-        self.sweep_expired()
+        with self._lock:
+            self.sweep_expired()
 
-        needed_counts = Counter(deck_cards)
-        for card_id, qty in needed_counts.items():
-            inv = self._inventories.get((owner_user_id, tcg_id, card_id))
-            if inv is None or inv.available_qty < qty:
-                avail = inv.available_qty if inv else 0
-                raise ValueError(
-                    f"No tienes suficientes copias libres de '{card_id}' para prestar el mazo "
-                    f"(requeridas: {qty}, libres: {avail})."
-                )
+            needed_counts = Counter(clean_cards)
+            for card_id, qty in needed_counts.items():
+                inv = self._inventories.get((clean_owner, tcg_id, card_id))
+                if inv is None or inv.available_qty < qty:
+                    avail = inv.available_qty if inv else 0
+                    raise ValueError(
+                        f"No tienes suficientes copias libres de '{card_id}' para prestar el mazo "
+                        f"(requeridas: {qty}, libres: {avail})."
+                    )
 
-        # Bloquear temporalmente las cartas del dueño sin transferir propiedad
-        for card_id, qty in needed_counts.items():
-            inv = self._inventories[(owner_user_id, tcg_id, card_id)]
-            inv.locked_qty += qty
-            self._persist_inventory_db(inv)
+            locked_entries: list[InventoryEntry] = []
+            for card_id in sorted(needed_counts.keys()):
+                inv = self._inventories[(clean_owner, tcg_id, card_id)]
+                inv.locked_qty += needed_counts[card_id]
+                locked_entries.append(inv)
 
-        now = _utc_now()
-        loan = DeckLoanRecord(
-            loan_id=f"loan-{tcg_id}-{uuid.uuid4().hex[:8]}",
-            tcg_id=tcg_id,
-            owner_user_id=owner_user_id,
-            borrower_user_id=borrower_user_id,
-            deck_name=deck_name,
-            deck_cards=list(deck_cards),
-            allowed_contexts=contexts,
-            duration_hours=duration_hours,
-            status="active",
-            loaned_at=now.isoformat(),
-            expires_at=(now + timedelta(hours=duration_hours)).isoformat(),
-        )
-        self._loans[loan.loan_id] = loan
-        self._persist_loan_db(loan)
-        return loan
+            now = _utc_now()
+            loan = DeckLoanRecord(
+                loan_id=f"loan-{tcg_id}-{uuid.uuid4().hex[:8]}",
+                tcg_id=tcg_id,
+                owner_user_id=clean_owner,
+                borrower_user_id=clean_borrower,
+                deck_name=clean_deck_name,
+                deck_cards=clean_cards,
+                allowed_contexts=contexts,
+                duration_hours=duration_hours,
+                status="active",
+                loaned_at=now.isoformat(),
+                expires_at=(now + timedelta(hours=duration_hours)).isoformat(),
+            )
+            self._loans[loan.loan_id] = loan
+            self._persist_loan_and_entries_atomic_db(loan, locked_entries)
+            return loan
 
     def verify_loan_playable(
         self,
@@ -432,42 +487,43 @@ class P2PExchangeService:
         match_context: str = "friendly",
         as_of_iso: str | None = None,
     ) -> dict[str, Any]:
-        self.sweep_expired(as_of_iso=as_of_iso)
-        loan = self._loans.get(loan_id)
-        if loan is None:
-            raise KeyError(f"Préstamo '{loan_id}' no encontrado.")
+        with self._lock:
+            self.sweep_expired(as_of_iso=as_of_iso)
+            loan = self._loans.get(loan_id)
+            if loan is None:
+                raise KeyError(f"Préstamo '{loan_id}' no encontrado.")
 
-        ctx = match_context.strip().lower()
-        if loan.borrower_user_id != borrower_user_id:
+            ctx = match_context.strip().lower()
+            if loan.borrower_user_id != borrower_user_id:
+                return {
+                    "playable": False,
+                    "loan_id": loan_id,
+                    "loan_status": loan.status,
+                    "reason": "El usuario no coincide con el prestatario autorizado del mazo.",
+                }
+            if loan.status != "active":
+                return {
+                    "playable": False,
+                    "loan_id": loan_id,
+                    "loan_status": loan.status,
+                    "reason": f"El préstamo ya no está activo (estado: '{loan.status}').",
+                }
+            if ctx not in loan.allowed_contexts:
+                return {
+                    "playable": False,
+                    "loan_id": loan_id,
+                    "loan_status": loan.status,
+                    "reason": f"El contexto '{ctx}' no está permitido para este préstamo ({loan.allowed_contexts}).",
+                }
             return {
-                "playable": False,
+                "playable": True,
                 "loan_id": loan_id,
                 "loan_status": loan.status,
-                "reason": "El usuario no coincide con el prestatario autorizado del mazo.",
+                "tcg_id": loan.tcg_id,
+                "deck_name": loan.deck_name,
+                "deck_cards": list(loan.deck_cards),
+                "expires_at": loan.expires_at,
             }
-        if loan.status != "active":
-            return {
-                "playable": False,
-                "loan_id": loan_id,
-                "loan_status": loan.status,
-                "reason": f"El préstamo ya no está activo (estado: '{loan.status}').",
-            }
-        if ctx not in loan.allowed_contexts:
-            return {
-                "playable": False,
-                "loan_id": loan_id,
-                "loan_status": loan.status,
-                "reason": f"El contexto '{ctx}' no está permitido para este préstamo ({loan.allowed_contexts}).",
-            }
-        return {
-            "playable": True,
-            "loan_id": loan_id,
-            "loan_status": loan.status,
-            "tcg_id": loan.tcg_id,
-            "deck_name": loan.deck_name,
-            "deck_cards": loan.deck_cards,
-            "expires_at": loan.expires_at,
-        }
 
     def end_deck_loan(
         self,
@@ -476,23 +532,26 @@ class P2PExchangeService:
         acting_user_id: str,
         action: Literal["return", "revoke"],
     ) -> DeckLoanRecord:
-        self.sweep_expired()
-        loan = self._loans.get(loan_id)
-        if loan is None:
-            raise KeyError(f"Préstamo '{loan_id}' no encontrado.")
-        if loan.status != "active":
-            raise ValueError(f"El préstamo ya finalizó con estado '{loan.status}'.")
+        clean_actor = ensure_safe_string(acting_user_id, field_name="acting_user_id", max_len=64)
 
-        if action == "return" and acting_user_id != loan.borrower_user_id:
-            raise ValueError("Solo el prestatario puede devolver el mazo.")
-        if action == "revoke" and acting_user_id != loan.owner_user_id:
-            raise ValueError("Solo el propietario puede revocar el préstamo.")
+        with self._lock:
+            self.sweep_expired()
+            loan = self._loans.get(loan_id)
+            if loan is None:
+                raise KeyError(f"Préstamo '{loan_id}' no encontrado.")
+            if loan.status != "active":
+                raise ValueError(f"El préstamo ya finalizó con estado '{loan.status}'.")
 
-        self._release_loan_locks(loan)
-        loan.status = "returned" if action == "return" else "revoked"
-        loan.ended_at = _utc_now().isoformat()
-        self._persist_loan_db(loan)
-        return loan
+            if action == "return" and clean_actor != loan.borrower_user_id:
+                raise ValueError("Solo el prestatario puede devolver el mazo.")
+            if action == "revoke" and clean_actor != loan.owner_user_id:
+                raise ValueError("Solo el propietario puede revocar el préstamo.")
+
+            released_entries = self._release_loan_locks_in_mem(loan)
+            loan.status = "returned" if action == "return" else "revoked"
+            loan.ended_at = _utc_now().isoformat()
+            self._persist_loan_and_entries_atomic_db(loan, released_entries)
+            return loan
 
     def list_deck_loans(
         self,
@@ -501,8 +560,9 @@ class P2PExchangeService:
         tcg_id: str | None = None,
         status: str | None = None,
     ) -> list[DeckLoanRecord]:
-        self.sweep_expired()
-        items = list(self._loans.values())
+        with self._lock:
+            self.sweep_expired()
+            items = list(self._loans.values())
         if user_id:
             items = [
                 l for l in items if user_id in {l.owner_user_id, l.borrower_user_id}
@@ -516,27 +576,28 @@ class P2PExchangeService:
         return sorted(items, key=lambda l: l.loaned_at)
 
     def sweep_expired(self, *, as_of_iso: str | None = None) -> dict[str, int]:
-        now = _utc_now(as_of_iso)
-        expired_offers = 0
-        expired_loans = 0
+        with self._lock:
+            now = _utc_now(as_of_iso)
+            expired_offers = 0
+            expired_loans = 0
 
-        for offer in self._offers.values():
-            if offer.status == "pending" and now >= _utc_now(offer.expires_at):
-                self._release_offer_escrow(offer)
-                offer.status = "expired"
-                offer.resolved_at = now.isoformat()
-                self._persist_offer_db(offer)
-                expired_offers += 1
+            for offer in self._offers.values():
+                if offer.status == "pending" and now >= _utc_now(offer.expires_at):
+                    released = self._release_offer_escrow_in_mem(offer)
+                    offer.status = "expired"
+                    offer.resolved_at = now.isoformat()
+                    self._persist_offer_and_entries_atomic_db(offer, released)
+                    expired_offers += 1
 
-        for loan in self._loans.values():
-            if loan.status == "active" and now >= _utc_now(loan.expires_at):
-                self._release_loan_locks(loan)
-                loan.status = "expired"
-                loan.ended_at = now.isoformat()
-                self._persist_loan_db(loan)
-                expired_loans += 1
+            for loan in self._loans.values():
+                if loan.status == "active" and now >= _utc_now(loan.expires_at):
+                    released = self._release_loan_locks_in_mem(loan)
+                    loan.status = "expired"
+                    loan.ended_at = now.isoformat()
+                    self._persist_loan_and_entries_atomic_db(loan, released)
+                    expired_loans += 1
 
-        return {"expired_offers": expired_offers, "expired_loans": expired_loans}
+            return {"expired_offers": expired_offers, "expired_loans": expired_loans}
 
     # --- Helpers internos ---
 
@@ -555,12 +616,13 @@ class P2PExchangeService:
         qty_map: dict[str, int] = {}
         rarity_map: dict[str, str] = {}
         for item in items:
-            cid = item.card_id.strip()
+            cid = ensure_safe_string(item.card_id, field_name="card_id", max_len=120)
+            rar = ensure_safe_string(item.rarity, field_name="rarity", max_len=32).lower()
             qty_map[cid] = qty_map.get(cid, 0) + item.quantity
-            rarity_map[cid] = item.rarity.strip().lower()
+            rarity_map[cid] = rar
         return [
-            CardBundleItem(card_id=cid, quantity=qty, rarity=rarity_map[cid])
-            for cid, qty in qty_map.items()
+            CardBundleItem(card_id=cid, quantity=qty_map[cid], rarity=rarity_map[cid])
+            for cid in sorted(qty_map.keys())
         ]
 
     def _validate_rarity_parity(
@@ -579,23 +641,79 @@ class P2PExchangeService:
                 f"máxima proporción permitida 2:1)."
             )
 
-    def _release_offer_escrow(self, offer: TradeOffer) -> None:
-        for item in offer.offered_cards:
+    def _release_offer_escrow_in_mem(self, offer: TradeOffer) -> list[InventoryEntry]:
+        released: list[InventoryEntry] = []
+        for item in sorted(offer.offered_cards, key=lambda c: c.card_id):
             inv = self._inventories.get((offer.proposer_user_id, offer.tcg_id, item.card_id))
             if inv is not None:
                 inv.locked_qty = max(0, inv.locked_qty - item.quantity)
-                self._persist_inventory_db(inv)
+                released.append(inv)
+        return released
 
-    def _release_loan_locks(self, loan: DeckLoanRecord) -> None:
-        for card_id, qty in Counter(loan.deck_cards).items():
+    def _release_loan_locks_in_mem(self, loan: DeckLoanRecord) -> list[InventoryEntry]:
+        released: list[InventoryEntry] = []
+        counts = Counter(loan.deck_cards)
+        for card_id in sorted(counts.keys()):
             inv = self._inventories.get((loan.owner_user_id, loan.tcg_id, card_id))
             if inv is not None:
-                inv.locked_qty = max(0, inv.locked_qty - qty)
-                self._persist_inventory_db(inv)
+                inv.locked_qty = max(0, inv.locked_qty - counts[card_id])
+                released.append(inv)
+        return released
 
-    # --- Persistencia PostgreSQL 17 (best-effort) ---
+    # --- Transacciones atómicas PostgreSQL 17 con SELECT ... FOR UPDATE ---
 
-    def _persist_inventory_db(self, entry: InventoryEntry) -> None:
+    def _lock_and_upsert_entries_cursor(
+        self, cur: Any, entries: list[InventoryEntry]
+    ) -> None:
+        ordered = sorted(entries, key=lambda e: (e.user_id, e.tcg_id, e.card_id))
+        for entry in ordered:
+            cur.execute(
+                """
+                SELECT owned_qty, locked_qty
+                FROM p2p_trade_inventories
+                WHERE user_id = %s AND tcg_id = %s AND card_id = %s
+                FOR UPDATE
+                """,
+                (entry.user_id, entry.tcg_id, entry.card_id),
+            )
+            cur.execute(
+                """
+                INSERT INTO p2p_trade_inventories (
+                    user_id, tcg_id, card_id, rarity, owned_qty, locked_qty, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, NOW())
+                ON CONFLICT (user_id, tcg_id, card_id) DO UPDATE SET
+                    rarity = EXCLUDED.rarity,
+                    owned_qty = EXCLUDED.owned_qty,
+                    locked_qty = EXCLUDED.locked_qty,
+                    updated_at = NOW()
+                """,
+                (
+                    entry.user_id,
+                    entry.tcg_id,
+                    entry.card_id,
+                    entry.rarity,
+                    entry.owned_qty,
+                    entry.locked_qty,
+                ),
+            )
+
+    def _persist_entries_atomic_db(self, entries: list[InventoryEntry]) -> None:
+        if not self._dsn or not entries:
+            return
+        try:
+            import psycopg
+
+            with psycopg.connect(self._dsn, connect_timeout=2) as conn:
+                with conn.cursor() as cur:
+                    self._lock_and_upsert_entries_cursor(cur, entries)
+                conn.commit()
+        except Exception:
+            return
+
+    def _persist_offer_and_entries_atomic_db(
+        self, offer: TradeOffer, entries: list[InventoryEntry]
+    ) -> None:
         if not self._dsn:
             return
         try:
@@ -604,39 +722,10 @@ class P2PExchangeService:
             with psycopg.connect(self._dsn, connect_timeout=2) as conn:
                 with conn.cursor() as cur:
                     cur.execute(
-                        """
-                        INSERT INTO p2p_trade_inventories (
-                            user_id, tcg_id, card_id, rarity, owned_qty, locked_qty, updated_at
-                        )
-                        VALUES (%s, %s, %s, %s, %s, %s, NOW())
-                        ON CONFLICT (user_id, tcg_id, card_id) DO UPDATE SET
-                            rarity = EXCLUDED.rarity,
-                            owned_qty = EXCLUDED.owned_qty,
-                            locked_qty = EXCLUDED.locked_qty,
-                            updated_at = NOW()
-                        """,
-                        (
-                            entry.user_id,
-                            entry.tcg_id,
-                            entry.card_id,
-                            entry.rarity,
-                            entry.owned_qty,
-                            entry.locked_qty,
-                        ),
+                        "SELECT status FROM p2p_trade_offers WHERE offer_id = %s FOR UPDATE",
+                        (offer.offer_id,),
                     )
-                conn.commit()
-        except Exception:
-            return
-
-    def _persist_offer_db(self, offer: TradeOffer) -> None:
-        if not self._dsn:
-            return
-        try:
-            import json
-            import psycopg
-
-            with psycopg.connect(self._dsn, connect_timeout=2) as conn:
-                with conn.cursor() as cur:
+                    self._lock_and_upsert_entries_cursor(cur, entries)
                     cur.execute(
                         """
                         INSERT INTO p2p_trade_offers (
@@ -667,15 +756,21 @@ class P2PExchangeService:
         except Exception:
             return
 
-    def _persist_loan_db(self, loan: DeckLoanRecord) -> None:
+    def _persist_loan_and_entries_atomic_db(
+        self, loan: DeckLoanRecord, entries: list[InventoryEntry]
+    ) -> None:
         if not self._dsn:
             return
         try:
-            import json
             import psycopg
 
             with psycopg.connect(self._dsn, connect_timeout=2) as conn:
                 with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT status FROM p2p_deck_loans WHERE loan_id = %s FOR UPDATE",
+                        (loan.loan_id,),
+                    )
+                    self._lock_and_upsert_entries_cursor(cur, entries)
                     cur.execute(
                         """
                         INSERT INTO p2p_deck_loans (

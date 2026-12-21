@@ -88,6 +88,8 @@ from card_tcg_ia.api.settings_router import build_settings_router
 from card_tcg_ia.api.social_auth_router import build_social_auth_router
 from card_tcg_ia.auth.social_service import SocialAuthService
 from card_tcg_ia.settings.store import SettingsStore
+from card_tcg_ia.api.menus_router import build_menus_router
+from card_tcg_ia.menus.service import MenusService
 
 settings = get_settings()
 SESSION_STORE = DuelSessionStore(settings=settings)
@@ -110,6 +112,10 @@ STORE_SERVICE = VirtualStoreService(
 )
 SETTINGS_STORE = SettingsStore()
 SOCIAL_AUTH_SERVICE = SocialAuthService(settings_store=SETTINGS_STORE)
+MENUS_SERVICE = MenusService(
+    settings_store=SETTINGS_STORE,
+    social_auth_service=SOCIAL_AUTH_SERVICE,
+)
 
 
 def _build_training_session_store() -> RedisTrainingSessionStore | None:
@@ -895,5 +901,109 @@ app.include_router(
         settings_store=SETTINGS_STORE,
         social_auth_service=SOCIAL_AUTH_SERVICE,
         on_account_deleted=_handle_account_deleted_cascade,
+    )
+)
+
+def _handle_duel_concede(game_id: str, conceding_user_id: str) -> dict[str, Any] | None:
+    """Cierra la partida activa por rendición, registra narración y guarda replay."""
+    session = _get_or_restore_session(game_id)
+    if session is None:
+        return None
+
+    state = session["state"]
+    players = getattr(state, "players", None) or {}
+    if isinstance(players, dict):
+        opponent_ids = [pid for pid in players.keys() if str(pid) != conceding_user_id]
+    else:
+        opponent_ids = [
+            getattr(p, "player_id", "")
+            for p in players
+            if getattr(p, "player_id", "") and getattr(p, "player_id", "") != conceding_user_id
+        ]
+    winner_id = str(opponent_ids[0]) if opponent_ids else None
+    victory_reason = f"concede:{conceding_user_id}"
+
+    session["narrator"].history.append(
+        NarrationLine(
+            event_type="duel_conceded",
+            style="shonen_duel",
+            headline="¡RENDICIÓN EN EL DUELO!",
+            body=f"{conceding_user_id} ha abandonado la partida.",
+            tags=[str(session["tcg_id"]), "concede"],
+        )
+    )
+    _persist_live_session(session, winner_player_id=winner_id, victory_reason=victory_reason)
+
+    serialized_narration = _serialize_narration(session["narrator"].history)
+    REPLAY_STORE.record_snapshot(
+        game_id=game_id,
+        tcg_id=str(session["tcg_id"]),
+        state=state,
+        narration=serialized_narration,
+    )
+    return {
+        "game_id": game_id,
+        "winner_player_id": winner_id,
+        "victory_reason": victory_reason,
+    }
+
+def _handle_duel_concede(game_id: str, conceding_user_id: str) -> dict[str, Any] | None:
+    """Cierra la partida activa por rendición, registra narración y guarda replay."""
+    session = _get_or_restore_session(game_id)
+    if session is None:
+        return None
+
+    state = session["state"]
+    players = getattr(state, "players", None) or {}
+    if isinstance(players, dict):
+        opponent_ids = [pid for pid in players.keys() if str(pid) != conceding_user_id]
+    else:
+        opponent_ids = [
+            getattr(p, "player_id", "")
+            for p in players
+            if getattr(p, "player_id", "") and getattr(p, "player_id", "") != conceding_user_id
+        ]
+    winner_id = str(opponent_ids[0]) if opponent_ids else None
+    victory_reason = f"concede:{conceding_user_id}"
+
+    session["narrator"].history.append(
+        NarrationLine(
+            event_type="duel_conceded",
+            style="shonen_duel",
+            headline="¡RENDICIÓN EN EL DUELO!",
+            body=f"{conceding_user_id} ha abandonado la partida.",
+            tags=[str(session["tcg_id"]), "concede"],
+        )
+    )
+    _persist_live_session(session, winner_player_id=winner_id, victory_reason=victory_reason)
+
+    serialized_narration = _serialize_narration(session["narrator"].history)
+    REPLAY_STORE.record_snapshot(
+        game_id=game_id,
+        tcg_id=str(session["tcg_id"]),
+        state=state,
+        narration=serialized_narration,
+    )
+    return {
+        "game_id": game_id,
+        "winner_player_id": winner_id,
+        "victory_reason": victory_reason,
+    }
+
+app.include_router(build_tournaments_router(TOURNAMENTS_SERVICE))
+app.include_router(build_economy_router(CURRENCY_SERVICE, STORE_SERVICE))
+app.include_router(build_training_router(TRAINING_MENTOR_SERVICE))
+app.include_router(
+    build_settings_router(
+        settings_store=SETTINGS_STORE,
+        social_auth_service=SOCIAL_AUTH_SERVICE,
+        on_account_deleted=_handle_account_deleted_cascade,
+    )
+)
+app.include_router(build_social_auth_router(social_auth_service=SOCIAL_AUTH_SERVICE))
+app.include_router(
+    build_menus_router(
+        menus_service=MENUS_SERVICE,
+        concede_handler=_handle_duel_concede,
     )
 )

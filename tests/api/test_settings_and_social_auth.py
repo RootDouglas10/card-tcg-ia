@@ -343,3 +343,82 @@ def test_social_callback_issues_session_token() -> None:
     body = cb.json()
     assert body["token_type"] == "bearer"
     assert body["access_token"] == f"jwt-for-{body['user_id']}"
+
+class _FakeRedisClient:
+    def __init__(self) -> None:
+        self.store: dict[str, tuple[int, str]] = {}
+        self.deleted_keys: list[str] = []
+
+    def setex(self, key: str, ttl: int, value: str) -> bool:
+        self.store[key] = (ttl, value)
+        return True
+
+    def get(self, key: str) -> str | None:
+        item = self.store.get(key)
+        return item[1] if item is not None else None
+
+    def delete(self, key: str) -> int:
+        self.deleted_keys.append(key)
+        return 1 if self.store.pop(key, None) is not None else 0
+
+
+def test_social_oauth_state_uses_redis_with_ttl_and_single_use() -> None:
+    fake_redis = _FakeRedisClient()
+    settings_store = SettingsStore()
+    social_service = SocialAuthService(
+        settings_store=settings_store,
+        state_ttl_seconds=180,
+        redis_client=fake_redis,
+    )
+    idem = _FakeIdempotencyStore()
+
+    app = FastAPI()
+    app.include_router(
+        build_social_auth_router(
+            social_auth_service=social_service,
+            idempotency_store=idem,  # type: ignore[arg-type]
+        )
+    )
+    client = TestClient(app)
+
+    # 1. Start guarda el state en Redis con el TTL configurado (180s)
+    start = client.post(
+        "/api/v1/auth/social/google/start",
+        json={"initial_tcg_id": "duel_monsters", "redirect_uri": "http://localhost:3000/auth/callback"},
+    )
+    assert start.status_code == 200
+    state = start.json()["state"]
+    redis_key = f"oauth:state:{state}"
+    assert redis_key in fake_redis.store
+    assert fake_redis.store[redis_key][0] == 180
+
+    # 2. Callback consume y elimina el state de Redis
+    cb = client.post(
+        "/api/v1/auth/social/google/callback",
+        json={
+            "state": state,
+            "identity": {
+                "provider": "google",
+                "provider_subject_id": "google-redis-sub-1",
+                "display_name": "KaibaRedis",
+            },
+        },
+        headers={"Idempotency-Key": "redis-cb-1"},
+    )
+    assert cb.status_code == 200
+    assert redis_key not in fake_redis.store
+    assert redis_key in fake_redis.deleted_keys
+
+    # 3. Reintentar con el mismo state ya consumido falla con 400
+    replay = client.post(
+        "/api/v1/auth/social/google/callback",
+        json={
+            "state": state,
+            "identity": {
+                "provider": "google",
+                "provider_subject_id": "google-redis-sub-1",
+            },
+        },
+        headers={"Idempotency-Key": "redis-cb-2"},
+    )
+    assert replay.status_code == 400

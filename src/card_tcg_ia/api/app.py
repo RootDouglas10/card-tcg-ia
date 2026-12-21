@@ -90,6 +90,10 @@ from card_tcg_ia.auth.social_service import SocialAuthService
 from card_tcg_ia.settings.store import SettingsStore
 from card_tcg_ia.api.routers.menus_router import build_menus_router
 from card_tcg_ia.menus.service import MenusService
+from card_tcg_ia.api.container import (
+    build_platform_services,
+    issue_social_access_token,
+)
 
 settings = get_settings()
 SESSION_STORE = DuelSessionStore(settings=settings)
@@ -115,6 +119,9 @@ SOCIAL_AUTH_SERVICE = SocialAuthService(settings_store=SETTINGS_STORE)
 MENUS_SERVICE = MenusService(
     settings_store=SETTINGS_STORE,
     social_auth_service=SOCIAL_AUTH_SERVICE,
+)
+_REDIS_CLIENT, SETTINGS_STORE, SOCIAL_AUTH_SERVICE, MENUS_SERVICE = build_platform_services(
+    SESSION_STORE
 )
 
 
@@ -1093,4 +1100,11 @@ MENUS_SERVICE = MenusService(
     settings_store=SETTINGS_STORE,
     social_auth_service=SOCIAL_AUTH_SERVICE,
     dsn=SESSION_STORE.pg_dsn,
+)
+
+app.include_router(
+    build_social_auth_router(
+        social_auth_service=SOCIAL_AUTH_SERVICE,
+        token_issuer=issue_social_access_token,
+    )
 )

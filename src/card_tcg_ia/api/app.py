@@ -75,6 +75,10 @@ from card_tcg_ia.progression.draft_service import DraftAndFormatService
 from card_tcg_ia.progression.postgres_world_repository import PostgresWorldRepository
 from card_tcg_ia.progression.tournaments_service import SwissTournamentAndGuildService
 from card_tcg_ia.social.p2p_exchange import P2PExchangeService
+from card_tcg_ia.api.economy_router import build_economy_router
+from card_tcg_ia.economy.currency_service import MultiTCGCurrencyAndPaymentService
+from card_tcg_ia.economy.store_service import VirtualStoreService
+
 
 settings = get_settings()
 SESSION_STORE = DuelSessionStore(settings=settings)
@@ -89,6 +93,12 @@ TOURNAMENTS_SERVICE = SwissTournamentAndGuildService(
 )
 AI_QUOTA_TRACKER = AIQuotaTracker()
 CATALOG_SYNC_PIPELINE = AutoCatalogSyncPipeline(cache_invalidator=invalidate_tcg_catalog_cache)
+CURRENCY_SERVICE = MultiTCGCurrencyAndPaymentService(dsn=SESSION_STORE.pg_dsn)
+STORE_SERVICE = VirtualStoreService(
+    currency_service=CURRENCY_SERVICE,
+    p2p_exchange_service=P2P_EXCHANGE_SERVICE,
+    dsn=SESSION_STORE.pg_dsn,
+)
 
 
 def _resolve_cors_origins() -> list[str]:
@@ -155,13 +165,18 @@ def _apply_security_headers(response: JSONResponse | Any, path: str) -> Any:
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-    if path.startswith("/api/v1/auth") or path.startswith("/api/v1/social/exchange"):
+    if (
+        path.startswith("/api/v1/auth")
+        or path.startswith("/api/v1/social/exchange")
+        or path.startswith("/api/v1/economy")
+    ):
         response.headers.setdefault("Cache-Control", "no-store, no-cache, must-revalidate")
     if os.getenv("APP_ENV", "development").strip().lower() in {"production", "prod", "staging"}:
         response.headers.setdefault(
             "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
         )
     return response
+    
 
 
 def _should_apply_rate_limit(request: Request, client_ip: str) -> bool:
@@ -811,3 +826,4 @@ app.include_router(
     )
 )
 app.include_router(build_tournaments_router(TOURNAMENTS_SERVICE))
+app.include_router(build_economy_router(CURRENCY_SERVICE, STORE_SERVICE))

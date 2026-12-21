@@ -26,6 +26,7 @@ services:
       - ./docker/postgres/migrations/009_p2p_trade_and_deck_loans.sql:/docker-entrypoint-initdb.d/09-p2p-exchange.sql:ro
       - ./docker/postgres/migrations/010_guilds_and_swiss_tournaments.sql:/docker-entrypoint-initdb.d/10-tournaments.sql:ro
       - ./docker/postgres/migrations/011_security_idempotency_and_locks.sql:/docker-entrypoint-initdb.d/11-security-phase-b.sql:ro
+      - ./docker/postgres/migrations/012_virtual_currencies_and_store.sql:/docker-entrypoint-initdb.d/12-virtual-currencies-store.sql:ro
     networks:
       - tcg_network
 

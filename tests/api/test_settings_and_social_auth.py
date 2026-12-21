@@ -5,9 +5,9 @@ from typing import Any
 from fastapi import FastAPI, Response
 from fastapi.testclient import TestClient
 
-from card_tcg_ia.api.idempotency import IdempotencyContext
-from card_tcg_ia.api.settings_router import build_settings_router
-from card_tcg_ia.api.social_auth_router import build_social_auth_router
+from card_tcg_ia.api.infra.idempotency import IdempotencyContext
+from card_tcg_ia.api.routers.settings_router import build_settings_router
+from card_tcg_ia.api.routers.social_auth_router import build_social_auth_router
 from card_tcg_ia.auth.social_service import SocialAuthService
 from card_tcg_ia.settings.store import SettingsStore
 

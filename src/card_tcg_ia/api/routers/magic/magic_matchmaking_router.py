@@ -2,12 +2,12 @@
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
-from card_tcg_ia.api.auth_router import get_current_user
+from card_tcg_ia.api.routers.auth_router import get_current_user
 from card_tcg_ia.api.routers.magic.magic_progression_router import (
     MAGIC_ASSESSMENT_ENGINE,
     MAGIC_PROGRESSION_SERVICE,
 )
-from card_tcg_ia.api.social_router import get_social_service
+from card_tcg_ia.api.routers.social_router import get_social_service
 from card_tcg_ia.auth.models import UserPublicProfile
 from card_tcg_ia.progression.magic.magic_matchmaking import MagicMatchmakingAndSparkyService
 from card_tcg_ia.progression.magic.magic_models import (

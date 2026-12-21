@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from card_tcg_ia.api.app import CURRENCY_SERVICE, app
-from card_tcg_ia.api.security_guard import create_hs256_access_token
+from card_tcg_ia.api.infra.security_guard import create_hs256_access_token
 from card_tcg_ia.economy.crypto_ledger import build_stripe_style_signature
 
 client = TestClient(app)

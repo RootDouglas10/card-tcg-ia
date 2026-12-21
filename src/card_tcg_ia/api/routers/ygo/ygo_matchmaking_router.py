@@ -2,8 +2,8 @@
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
-from card_tcg_ia.api.auth_router import get_current_user
-from card_tcg_ia.api.social_router import get_social_service
+from card_tcg_ia.api.routers.auth_router import get_current_user
+from card_tcg_ia.api.routers.social_router import get_social_service
 from card_tcg_ia.api.routers.ygo.ygo_progression_router import (
     YGO_ASSESSMENT_ENGINE,
     YGO_PROGRESSION_SERVICE,

@@ -6,8 +6,8 @@ from typing import Any
 from fastapi import FastAPI, Response
 from fastapi.testclient import TestClient
 
-from card_tcg_ia.api.idempotency import IdempotencyContext
-from card_tcg_ia.api.training_router import build_training_router
+from card_tcg_ia.api.infra.idempotency import IdempotencyContext
+from card_tcg_ia.api.routers.training_router import build_training_router
 
 
 @dataclass

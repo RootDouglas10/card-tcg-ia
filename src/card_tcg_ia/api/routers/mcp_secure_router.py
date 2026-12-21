@@ -5,7 +5,7 @@ from typing import Any, Callable
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 
-from card_tcg_ia.api.ai_security import (
+from card_tcg_ia.api.infra.ai_security import (
     ALLOWED_MCP_TOOLS,
     AIQuotaTracker,
     execute_allowlisted_mcp_tool,

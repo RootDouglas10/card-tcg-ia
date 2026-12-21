@@ -9,3 +9,5 @@ __pycache__/
 # Variables de entorno secretas
 .env
 *.pyc
+
+.cache/

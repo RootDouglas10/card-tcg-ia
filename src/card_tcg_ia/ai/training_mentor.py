@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 from card_tcg_ia.ai.assist_context import build_assist_payload
 from card_tcg_ia.ai.narrator import AnimeNarrator, NarrationLine
 from card_tcg_ia.ai.strategist import HeuristicStrategist
-from card_tcg_ia.api.ai_security import (
+from card_tcg_ia.api.infra.ai_security import (
     AIQuotaTracker,
     sanitize_untrusted_prompt_text,
 )

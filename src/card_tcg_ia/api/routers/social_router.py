@@ -5,7 +5,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, status
 from pydantic import BaseModel, Field
 
-from card_tcg_ia.api.auth_router import get_account_store, get_current_user
+from card_tcg_ia.api.routers.auth_router import get_account_store, get_current_user
 from card_tcg_ia.auth.models import UserPublicProfile
 from card_tcg_ia.auth.store import UserAccountStore
 from card_tcg_ia.social.models import (

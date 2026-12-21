@@ -5,7 +5,7 @@ from typing import Any, Callable
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from card_tcg_ia.api.security_guard import (
+from card_tcg_ia.api.infra.security_guard import (
     AuthenticatedPrincipal,
     assert_actor_matches_principal,
     get_optional_principal,

@@ -6,8 +6,8 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from card_tcg_ia.api.app import app
-from card_tcg_ia.api.auth_router import ACCOUNT_STORE
-from card_tcg_ia.api.social_router import SOCIAL_SERVICE
+from card_tcg_ia.api.routers.auth_router import ACCOUNT_STORE
+from card_tcg_ia.api.routers.social_router import SOCIAL_SERVICE
 from card_tcg_ia.social.service import SocialPlatformService
 
 

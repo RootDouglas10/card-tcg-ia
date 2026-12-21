@@ -21,9 +21,9 @@ from card_tcg_ia.ai.training_mentor import (
     RedisTrainingSessionStore,
     TrainingMentorService,
 )
-from card_tcg_ia.api import social_router, worlds_router
-from card_tcg_ia.api.ai_router import build_ai_router
-from card_tcg_ia.api.ai_security import (
+from card_tcg_ia.api.routers import social_router, worlds_router
+from card_tcg_ia.api.routers.ai_router import build_ai_router
+from card_tcg_ia.api.infra.ai_security import (
     AIQuotaTracker,
     MAX_CATALOG_CARDS_BATCH,
     MAX_CATALOG_RULES_BATCH,
@@ -32,13 +32,13 @@ from card_tcg_ia.api.ai_security import (
     validate_catalog_sync_payload,
     verify_mcp_bridge_request,
 )
-from card_tcg_ia.api.auth_router import router as auth_router
-from card_tcg_ia.api.deck_lab_router import build_deck_lab_router
-from card_tcg_ia.api.draft_router import build_draft_router
-from card_tcg_ia.api.economy_router import build_economy_router
-from card_tcg_ia.api.mcp_secure_router import build_mcp_secure_router
-from card_tcg_ia.api.p2p_exchange_router import build_p2p_exchange_router
-from card_tcg_ia.api.replays_router import build_replays_router
+from card_tcg_ia.api.routers.auth_router import router as auth_router
+from card_tcg_ia.api.routers.deck_lab_router import build_deck_lab_router
+from card_tcg_ia.api.routers.draft_router import build_draft_router
+from card_tcg_ia.api.routers.economy_router import build_economy_router
+from card_tcg_ia.api.routers.mcp_secure_router import build_mcp_secure_router
+from card_tcg_ia.api.routers.p2p_exchange_router import build_p2p_exchange_router
+from card_tcg_ia.api.routers.replays_router import build_replays_router
 from card_tcg_ia.api.routers.magic import (
     magic_economy_router,
     magic_matchmaking_router,
@@ -54,13 +54,13 @@ from card_tcg_ia.api.routers.ygo import (
     ygo_matchmaking_router,
     ygo_progression_router,
 )
-from card_tcg_ia.api.security_guard import (
+from card_tcg_ia.api.infra.security_guard import (
     AuthenticatedPrincipal,
     get_optional_principal,
 )
-from card_tcg_ia.api.session_store import DuelSessionStore
-from card_tcg_ia.api.tournaments_router import build_tournaments_router
-from card_tcg_ia.api.training_router import build_training_router
+from card_tcg_ia.api.infra.session_store import DuelSessionStore
+from card_tcg_ia.api.routers.tournaments_router import build_tournaments_router
+from card_tcg_ia.api.routers.training_router import build_training_router
 from card_tcg_ia.catalogs.redis_cache import invalidate_tcg_catalog_cache
 from card_tcg_ia.catalogs.sync_pipeline import AutoCatalogSyncPipeline, CatalogSnapshot
 from card_tcg_ia.config import get_settings
@@ -84,11 +84,11 @@ from card_tcg_ia.progression.postgres_world_repository import PostgresWorldRepos
 from card_tcg_ia.progression.tournaments_service import SwissTournamentAndGuildService
 from card_tcg_ia.social.p2p_exchange import P2PExchangeService
 
-from card_tcg_ia.api.settings_router import build_settings_router
-from card_tcg_ia.api.social_auth_router import build_social_auth_router
+from card_tcg_ia.api.routers.settings_router import build_settings_router
+from card_tcg_ia.api.routers.social_auth_router import build_social_auth_router
 from card_tcg_ia.auth.social_service import SocialAuthService
 from card_tcg_ia.settings.store import SettingsStore
-from card_tcg_ia.api.menus_router import build_menus_router
+from card_tcg_ia.api.routers.menus_router import build_menus_router
 from card_tcg_ia.menus.service import MenusService
 
 settings = get_settings()
@@ -883,7 +883,7 @@ def _handle_account_deleted_cascade(user_id: str) -> None:
 
     # 2. Eliminar cuenta local/sesiones en auth_router si expone store o helper
     try:
-        from card_tcg_ia.api import auth_router as auth_mod
+        from card_tcg_ia.api.routers import auth_router as auth_mod
 
         for attr_name in ("AUTH_SERVICE", "AUTH_STORE", "_AUTH_STORE"):
             store = getattr(auth_mod, attr_name, None)
@@ -1021,7 +1021,7 @@ def _issue_social_access_token(login_data: dict[str, Any]) -> str:
 
     # Reutiliza el emisor oficial de tu módulo de auth si existe
     try:
-        from card_tcg_ia.api import auth_router as auth_mod
+        from card_tcg_ia.api.routers import auth_router as auth_mod
 
         for fn_name in ("create_access_token", "issue_access_token", "_create_access_token"):
             fn = getattr(auth_mod, fn_name, None)
@@ -1031,7 +1031,7 @@ def _issue_social_access_token(login_data: dict[str, Any]) -> str:
         pass
 
     try:
-        from card_tcg_ia.api import security_guard as guard_mod
+        from card_tcg_ia.api.infra import security_guard as guard_mod
 
         for fn_name in ("create_access_token", "issue_access_token", "encode_token"):
             fn = getattr(guard_mod, fn_name, None)

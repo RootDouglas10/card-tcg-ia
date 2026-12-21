@@ -5,7 +5,7 @@ from typing import Any, Callable
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from card_tcg_ia.api.idempotency import MAX_DECK_PAYLOAD_CARDS, ensure_safe_string
+from card_tcg_ia.api.infra.idempotency import MAX_DECK_PAYLOAD_CARDS, ensure_safe_string
 from card_tcg_ia.progression.deck_lab import (
     DeckCardSpec,
     DeckLaboratoryService,

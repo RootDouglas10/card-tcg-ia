@@ -3,7 +3,7 @@ from __future__ import annotations
 from fastapi.testclient import TestClient
 
 from card_tcg_ia.api.app import app
-from card_tcg_ia.api.auth_router import get_account_store
+from card_tcg_ia.api.routers.auth_router import get_account_store
 from card_tcg_ia.auth.store import UserAccountStore
 from card_tcg_ia.config import AppSettings
 from card_tcg_ia.notifications.mailer import NotificationMailer, SMTPConfig, SMTPProviderPreset

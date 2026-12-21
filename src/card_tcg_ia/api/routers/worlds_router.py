@@ -2,12 +2,12 @@
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
-from card_tcg_ia.api.auth_router import get_current_user
+from card_tcg_ia.api.routers.auth_router import get_current_user
 from card_tcg_ia.api.routers.magic.magic_matchmaking_router import MAGIC_MATCHMAKING_SERVICE
 from card_tcg_ia.api.routers.magic.magic_progression_router import MAGIC_PROGRESSION_SERVICE
 from card_tcg_ia.api.routers.pokemon.pokemon_matchmaking_router import POKEMON_MATCHMAKING_SERVICE
 from card_tcg_ia.api.routers.pokemon.pokemon_progression_router import POKEMON_PROGRESSION_SERVICE
-from card_tcg_ia.api.social_router import get_social_service
+from card_tcg_ia.api.routers.social_router import get_social_service
 from card_tcg_ia.api.routers.ygo.ygo_matchmaking_router import YGO_MATCHMAKING_SERVICE
 from card_tcg_ia.api.routers.ygo.ygo_progression_router import YGO_PROGRESSION_SERVICE
 from card_tcg_ia.auth.models import UserPublicProfile

@@ -11,8 +11,8 @@ from urllib.parse import urlparse
 
 from fastapi import Header, HTTPException, Request
 
-from card_tcg_ia.api.idempotency import ensure_safe_string
-from card_tcg_ia.api.security_guard import redact_fog_of_war_state
+from card_tcg_ia.api.infra.idempotency import ensure_safe_string
+from card_tcg_ia.api.infra.security_guard import redact_fog_of_war_state
 from card_tcg_ia.core.replays import evaluate_board_advantage
 from card_tcg_ia.progression.deck_lab import hypergeometric_probability
 

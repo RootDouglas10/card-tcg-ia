@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from fastapi.testclient import TestClient
 
-from card_tcg_ia.api.ai_security import sanitize_untrusted_prompt_text
+from card_tcg_ia.api.infra.ai_security import sanitize_untrusted_prompt_text
 from card_tcg_ia.api.app import build_duel_ai_directive, app
-from card_tcg_ia.api.security_guard import create_hs256_access_token
+from card_tcg_ia.api.infra.security_guard import create_hs256_access_token
 
 client = TestClient(app)
 

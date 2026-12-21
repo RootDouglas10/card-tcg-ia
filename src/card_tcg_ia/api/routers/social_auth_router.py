@@ -5,7 +5,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
 
-from card_tcg_ia.api.idempotency import (
+from card_tcg_ia.api.infra.idempotency import (
     IdempotencyContext,
     IdempotencyStore,
     get_default_idempotency_store,

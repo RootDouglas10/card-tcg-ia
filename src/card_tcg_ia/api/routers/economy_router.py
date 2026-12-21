@@ -5,13 +5,13 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
-from card_tcg_ia.api.idempotency import (
+from card_tcg_ia.api.infra.idempotency import (
     IdempotencyContext,
     IdempotencyStore,
     get_default_idempotency_store,
     get_idempotency_context,
 )
-from card_tcg_ia.api.security_guard import (
+from card_tcg_ia.api.infra.security_guard import (
     AuthenticatedPrincipal,
     assert_actor_matches_principal,
     get_optional_principal,

@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from card_tcg_ia.api.idempotency import ensure_safe_string
+from card_tcg_ia.api.infra.idempotency import ensure_safe_string
 from card_tcg_ia.economy.crypto_ledger import (
     compute_ledger_entry_hmac,
     decrypt_sensitive_receipt,

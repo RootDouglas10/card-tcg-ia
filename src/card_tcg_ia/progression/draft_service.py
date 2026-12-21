@@ -11,7 +11,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from card_tcg_ia.api.idempotency import (
+from card_tcg_ia.api.infra.idempotency import (
     MAX_BANLIST_ITEMS,
     MAX_CUBE_PAYLOAD_CARDS,
     MAX_DECK_PAYLOAD_CARDS,

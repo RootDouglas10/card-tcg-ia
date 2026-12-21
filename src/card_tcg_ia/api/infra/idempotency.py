@@ -287,7 +287,7 @@ def get_default_idempotency_store() -> IdempotencyStore:
         if _DEFAULT_STORE is None:
             dsn: str | None = None
             try:
-                from card_tcg_ia.api.session_store import DuelSessionStore
+                from card_tcg_ia.api.infra.session_store import DuelSessionStore
                 from card_tcg_ia.config import get_settings
 
                 dsn = DuelSessionStore(settings=get_settings()).pg_dsn

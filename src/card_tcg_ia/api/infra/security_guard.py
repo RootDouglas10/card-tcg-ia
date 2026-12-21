@@ -394,7 +394,7 @@ class IdempotencyStore:
             return self._dsn
         self._dsn_resolved = True
         try:
-            from card_tcg_ia.api.session_store import DuelSessionStore
+            from card_tcg_ia.api.infra.session_store import DuelSessionStore
             from card_tcg_ia.config import get_settings
 
             self._dsn = DuelSessionStore(settings=get_settings()).pg_dsn

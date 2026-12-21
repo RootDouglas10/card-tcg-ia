@@ -9,7 +9,7 @@ from card_tcg_ia.ai.copilot import TacticalCopilotEngine
 from card_tcg_ia.ai.memory import CoachMemoryStore
 from card_tcg_ia.ai.providers import MultiProviderLLMGateway
 from card_tcg_ia.api.app import app
-from card_tcg_ia.api.auth_router import get_account_store
+from card_tcg_ia.api.routers.auth_router import get_account_store
 from card_tcg_ia.auth.store import UserAccountStore
 from card_tcg_ia.config import AppSettings
 from card_tcg_ia.core.chains import (

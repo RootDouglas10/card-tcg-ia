@@ -5,7 +5,7 @@ import uuid
 from fastapi.testclient import TestClient
 
 from card_tcg_ia.api.app import app
-from card_tcg_ia.api.security_guard import create_hs256_access_token
+from card_tcg_ia.api.infra.security_guard import create_hs256_access_token
 
 client = TestClient(app)
 

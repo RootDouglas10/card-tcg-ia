@@ -8,7 +8,7 @@ import time
 import uuid
 from typing import Any
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -21,8 +21,10 @@ from card_tcg_ia.ai.training_mentor import (
     RedisTrainingSessionStore,
     TrainingMentorService,
 )
-from card_tcg_ia.api.routers import social_router, worlds_router
-from card_tcg_ia.api.routers.ai_router import build_ai_router
+from card_tcg_ia.api.container import (
+    build_platform_services,
+    issue_social_access_token,
+)
 from card_tcg_ia.api.infra.ai_security import (
     AIQuotaTracker,
     MAX_CATALOG_CARDS_BATCH,
@@ -32,35 +34,42 @@ from card_tcg_ia.api.infra.ai_security import (
     validate_catalog_sync_payload,
     verify_mcp_bridge_request,
 )
-from card_tcg_ia.api.routers.auth_router import router as auth_router
-from card_tcg_ia.api.routers.deck_lab_router import build_deck_lab_router
-from card_tcg_ia.api.routers.draft_router import build_draft_router
-from card_tcg_ia.api.routers.economy_router import build_economy_router
-from card_tcg_ia.api.routers.mcp_secure_router import build_mcp_secure_router
-from card_tcg_ia.api.routers.p2p_exchange_router import build_p2p_exchange_router
-from card_tcg_ia.api.routers.replays_router import build_replays_router
-from card_tcg_ia.api.routers.magic import (
-    magic_economy_router,
-    magic_matchmaking_router,
-    magic_progression_router,
-)
-from card_tcg_ia.api.routers.pokemon import (
-    pokemon_economy_router,
-    pokemon_matchmaking_router,
-    pokemon_progression_router,
-)
-from card_tcg_ia.api.routers.ygo import (
-    ygo_economy_router,
-    ygo_matchmaking_router,
-    ygo_progression_router,
-)
 from card_tcg_ia.api.infra.security_guard import (
     AuthenticatedPrincipal,
     get_optional_principal,
 )
 from card_tcg_ia.api.infra.session_store import DuelSessionStore
+from card_tcg_ia.api.routers import social_router, worlds_router
+from card_tcg_ia.api.routers.ai_router import build_ai_router
+from card_tcg_ia.api.routers.auth_router import router as auth_router
+from card_tcg_ia.api.routers.deck_lab_router import build_deck_lab_router
+from card_tcg_ia.api.routers.draft_router import build_draft_router
+from card_tcg_ia.api.routers.duels_router import CreateDuelRequest, build_duels_router
+from card_tcg_ia.api.routers.economy_router import build_economy_router
+from card_tcg_ia.api.routers.magic import (
+    magic_economy_router,
+    magic_matchmaking_router,
+    magic_progression_router,
+)
+from card_tcg_ia.api.routers.mcp_secure_router import build_mcp_secure_router
+from card_tcg_ia.api.routers.menus_router import build_menus_router
+from card_tcg_ia.api.routers.narrative_router import build_narrative_router
+from card_tcg_ia.api.routers.p2p_exchange_router import build_p2p_exchange_router
+from card_tcg_ia.api.routers.pokemon import (
+    pokemon_economy_router,
+    pokemon_matchmaking_router,
+    pokemon_progression_router,
+)
+from card_tcg_ia.api.routers.replays_router import build_replays_router
+from card_tcg_ia.api.routers.settings_router import build_settings_router
+from card_tcg_ia.api.routers.social_auth_router import build_social_auth_router
 from card_tcg_ia.api.routers.tournaments_router import build_tournaments_router
 from card_tcg_ia.api.routers.training_router import build_training_router
+from card_tcg_ia.api.routers.ygo import (
+    ygo_economy_router,
+    ygo_matchmaking_router,
+    ygo_progression_router,
+)
 from card_tcg_ia.catalogs.redis_cache import invalidate_tcg_catalog_cache
 from card_tcg_ia.catalogs.sync_pipeline import AutoCatalogSyncPipeline, CatalogSnapshot
 from card_tcg_ia.config import get_settings
@@ -84,18 +93,6 @@ from card_tcg_ia.progression.postgres_world_repository import PostgresWorldRepos
 from card_tcg_ia.progression.tournaments_service import SwissTournamentAndGuildService
 from card_tcg_ia.social.p2p_exchange import P2PExchangeService
 
-from card_tcg_ia.api.routers.settings_router import build_settings_router
-from card_tcg_ia.api.routers.social_auth_router import build_social_auth_router
-from card_tcg_ia.auth.social_service import SocialAuthService
-from card_tcg_ia.settings.store import SettingsStore
-from card_tcg_ia.api.routers.menus_router import build_menus_router
-from card_tcg_ia.menus.service import MenusService
-from card_tcg_ia.api.container import (
-    build_platform_services,
-    issue_social_access_token,
-)
-from card_tcg_ia.api.routers.duels_router import CreateDuelRequest, build_duels_router
-
 settings = get_settings()
 SESSION_STORE = DuelSessionStore(settings=settings)
 WORLD_REPO = PostgresWorldRepository(dsn=SESSION_STORE.pg_dsn)
@@ -115,15 +112,13 @@ STORE_SERVICE = VirtualStoreService(
     p2p_exchange_service=P2P_EXCHANGE_SERVICE,
     dsn=SESSION_STORE.pg_dsn,
 )
-SETTINGS_STORE = SettingsStore()
-SOCIAL_AUTH_SERVICE = SocialAuthService(settings_store=SETTINGS_STORE)
-MENUS_SERVICE = MenusService(
-    settings_store=SETTINGS_STORE,
-    social_auth_service=SOCIAL_AUTH_SERVICE,
-)
-_REDIS_CLIENT, SETTINGS_STORE, SOCIAL_AUTH_SERVICE, MENUS_SERVICE = build_platform_services(
-    SESSION_STORE
-)
+(
+    _REDIS_CLIENT,
+    SETTINGS_STORE,
+    SOCIAL_AUTH_SERVICE,
+    MENUS_SERVICE,
+    NARRATIVE_SERVICE,
+) = build_platform_services(SESSION_STORE)
 
 
 def _build_training_session_store() -> RedisTrainingSessionStore | None:
@@ -206,7 +201,13 @@ app.add_middleware(
     allow_origins=_resolve_cors_origins(),
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "X-MCP-Bridge-Token"],
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "Idempotency-Key",
+        "X-MCP-Bridge-Token",
+        "X-User-Id",
+    ],
 )
 
 _AI_DUEL_PATH_RE = re.compile(r"^/api/v1/(?:ai/duels|duels)/([^/]+)")
@@ -340,7 +341,6 @@ async def enforce_perimeter_ai_and_mcp_middleware(request: Request, call_next: A
 
     response = await call_next(request)
     return _apply_security_headers(response, path)
-
 
 
 class SyncCatalogRequest(BaseModel):
@@ -587,6 +587,7 @@ def health_check() -> dict[str, Any]:
         "services": _check_infrastructure(),
     }
 
+
 @app.post("/api/v1/catalogs/{tcg_id}/sync")
 def sync_tcg_catalog(
     tcg_id: str,
@@ -681,6 +682,77 @@ def _build_safe_deck_lab_ai_advice(tcg_id: str, question: str) -> dict[str, Any]
     }
 
 
+def _handle_account_deleted_cascade(user_id: str) -> None:
+    """Limpia sesiones activas y registros locales asociados al usuario eliminado."""
+    training_sessions = getattr(TRAINING_MENTOR_SERVICE, "_sessions", None)
+    if isinstance(training_sessions, dict):
+        stale_ids = [
+            sid
+            for sid, rec in list(training_sessions.items())
+            if getattr(rec, "user_id", None) == user_id
+        ]
+        for sid in stale_ids:
+            training_sessions.pop(sid, None)
+
+    try:
+        from card_tcg_ia.api.routers import auth_router as auth_mod
+
+        for attr_name in ("AUTH_SERVICE", "AUTH_STORE", "_AUTH_STORE"):
+            store = getattr(auth_mod, attr_name, None)
+            if store is None:
+                continue
+            for method_name in ("delete_user", "delete_account", "revoke_user_sessions"):
+                fn = getattr(store, method_name, None)
+                if callable(fn):
+                    fn(user_id)
+    except Exception:
+        pass
+
+
+def _handle_duel_concede(game_id: str, conceding_user_id: str) -> dict[str, Any] | None:
+    """Cierra la partida activa por rendición, registra narración y guarda replay."""
+    session = _get_or_restore_session(game_id)
+    if session is None:
+        return None
+
+    state = session["state"]
+    players = getattr(state, "players", None) or {}
+    if isinstance(players, dict):
+        opponent_ids = [pid for pid in players.keys() if str(pid) != conceding_user_id]
+    else:
+        opponent_ids = [
+            getattr(p, "player_id", "")
+            for p in players
+            if getattr(p, "player_id", "") and getattr(p, "player_id", "") != conceding_user_id
+        ]
+    winner_id = str(opponent_ids[0]) if opponent_ids else None
+    victory_reason = f"concede:{conceding_user_id}"
+
+    session["narrator"].history.append(
+        NarrationLine(
+            event_type="duel_conceded",
+            style="shonen_duel",
+            headline="¡RENDICIÓN EN EL DUELO!",
+            body=f"{conceding_user_id} ha abandonado la partida.",
+            tags=[str(session["tcg_id"]), "concede"],
+        )
+    )
+    _persist_live_session(session, winner_player_id=winner_id, victory_reason=victory_reason)
+
+    serialized_narration = _serialize_narration(session["narrator"].history)
+    REPLAY_STORE.record_snapshot(
+        game_id=game_id,
+        tcg_id=str(session["tcg_id"]),
+        state=state,
+        narration=serialized_narration,
+    )
+    return {
+        "game_id": game_id,
+        "winner_player_id": winner_id,
+        "victory_reason": victory_reason,
+    }
+
+
 app.include_router(
     build_mcp_secure_router(
         session_loader=_get_or_restore_session,
@@ -724,244 +796,21 @@ app.include_router(
     build_settings_router(
         settings_store=SETTINGS_STORE,
         social_auth_service=SOCIAL_AUTH_SERVICE,
-    )
-)
-app.include_router(build_social_auth_router(social_auth_service=SOCIAL_AUTH_SERVICE))
-
-def _handle_account_deleted_cascade(user_id: str) -> None:
-    """Limpia sesiones activas y registros locales asociados al usuario eliminado."""
-    # 1. Cerrar/limpiar sesiones activas del Training Mentor si existen en memoria
-    training_sessions = getattr(TRAINING_MENTOR_SERVICE, "_sessions", None)
-    if isinstance(training_sessions, dict):
-        stale_ids = [
-            sid
-            for sid, rec in list(training_sessions.items())
-            if getattr(rec, "user_id", None) == user_id
-        ]
-        for sid in stale_ids:
-            training_sessions.pop(sid, None)
-
-    # 2. Eliminar cuenta local/sesiones en auth_router si expone store o helper
-    try:
-        from card_tcg_ia.api.routers import auth_router as auth_mod
-
-        for attr_name in ("AUTH_SERVICE", "AUTH_STORE", "_AUTH_STORE"):
-            store = getattr(auth_mod, attr_name, None)
-            if store is None:
-                continue
-            for method_name in ("delete_user", "delete_account", "revoke_user_sessions"):
-                fn = getattr(store, method_name, None)
-                if callable(fn):
-                    fn(user_id)
-    except Exception:
-        pass
-
-app.include_router(
-    build_settings_router(
-        settings_store=SETTINGS_STORE,
-        social_auth_service=SOCIAL_AUTH_SERVICE,
         on_account_deleted=_handle_account_deleted_cascade,
     )
 )
-
-def _handle_duel_concede(game_id: str, conceding_user_id: str) -> dict[str, Any] | None:
-    """Cierra la partida activa por rendición, registra narración y guarda replay."""
-    session = _get_or_restore_session(game_id)
-    if session is None:
-        return None
-
-    state = session["state"]
-    players = getattr(state, "players", None) or {}
-    if isinstance(players, dict):
-        opponent_ids = [pid for pid in players.keys() if str(pid) != conceding_user_id]
-    else:
-        opponent_ids = [
-            getattr(p, "player_id", "")
-            for p in players
-            if getattr(p, "player_id", "") and getattr(p, "player_id", "") != conceding_user_id
-        ]
-    winner_id = str(opponent_ids[0]) if opponent_ids else None
-    victory_reason = f"concede:{conceding_user_id}"
-
-    session["narrator"].history.append(
-        NarrationLine(
-            event_type="duel_conceded",
-            style="shonen_duel",
-            headline="¡RENDICIÓN EN EL DUELO!",
-            body=f"{conceding_user_id} ha abandonado la partida.",
-            tags=[str(session["tcg_id"]), "concede"],
-        )
-    )
-    _persist_live_session(session, winner_player_id=winner_id, victory_reason=victory_reason)
-
-    serialized_narration = _serialize_narration(session["narrator"].history)
-    REPLAY_STORE.record_snapshot(
-        game_id=game_id,
-        tcg_id=str(session["tcg_id"]),
-        state=state,
-        narration=serialized_narration,
-    )
-    return {
-        "game_id": game_id,
-        "winner_player_id": winner_id,
-        "victory_reason": victory_reason,
-    }
-
-def _handle_duel_concede(game_id: str, conceding_user_id: str) -> dict[str, Any] | None:
-    """Cierra la partida activa por rendición, registra narración y guarda replay."""
-    session = _get_or_restore_session(game_id)
-    if session is None:
-        return None
-
-    state = session["state"]
-    players = getattr(state, "players", None) or {}
-    if isinstance(players, dict):
-        opponent_ids = [pid for pid in players.keys() if str(pid) != conceding_user_id]
-    else:
-        opponent_ids = [
-            getattr(p, "player_id", "")
-            for p in players
-            if getattr(p, "player_id", "") and getattr(p, "player_id", "") != conceding_user_id
-        ]
-    winner_id = str(opponent_ids[0]) if opponent_ids else None
-    victory_reason = f"concede:{conceding_user_id}"
-
-    session["narrator"].history.append(
-        NarrationLine(
-            event_type="duel_conceded",
-            style="shonen_duel",
-            headline="¡RENDICIÓN EN EL DUELO!",
-            body=f"{conceding_user_id} ha abandonado la partida.",
-            tags=[str(session["tcg_id"]), "concede"],
-        )
-    )
-    _persist_live_session(session, winner_player_id=winner_id, victory_reason=victory_reason)
-
-    serialized_narration = _serialize_narration(session["narrator"].history)
-    REPLAY_STORE.record_snapshot(
-        game_id=game_id,
-        tcg_id=str(session["tcg_id"]),
-        state=state,
-        narration=serialized_narration,
-    )
-    return {
-        "game_id": game_id,
-        "winner_player_id": winner_id,
-        "victory_reason": victory_reason,
-    }
-
-app.include_router(build_tournaments_router(TOURNAMENTS_SERVICE))
-app.include_router(build_economy_router(CURRENCY_SERVICE, STORE_SERVICE))
-app.include_router(build_training_router(TRAINING_MENTOR_SERVICE))
-app.include_router(
-    build_settings_router(
-        settings_store=SETTINGS_STORE,
-        social_auth_service=SOCIAL_AUTH_SERVICE,
-        on_account_deleted=_handle_account_deleted_cascade,
-    )
-)
-app.include_router(build_social_auth_router(social_auth_service=SOCIAL_AUTH_SERVICE))
-app.include_router(
-    build_menus_router(
-        menus_service=MENUS_SERVICE,
-        concede_handler=_handle_duel_concede,
-    )
-)
-
-def _issue_social_access_token(login_data: dict[str, Any]) -> str:
-    """Emite el mismo JWT/token de sesión que auth_router para cuentas sociales."""
-    user_id = str(login_data["user_id"])
-    claims = {
-        "sub": user_id,
-        "user_id": user_id,
-        "roles": ["player"],
-        "auth_provider": str(login_data["auth_provider"]),
-        "is_new_social_account": bool(login_data.get("is_new_social_account", False)),
-    }
-
-    # Reutiliza el emisor oficial de tu módulo de auth si existe
-    try:
-        from card_tcg_ia.api.routers import auth_router as auth_mod
-
-        for fn_name in ("create_access_token", "issue_access_token", "_create_access_token"):
-            fn = getattr(auth_mod, fn_name, None)
-            if callable(fn):
-                return str(fn(claims))
-    except Exception:
-        pass
-
-    try:
-        from card_tcg_ia.api.infra import security_guard as guard_mod
-
-        for fn_name in ("create_access_token", "issue_access_token", "encode_token"):
-            fn = getattr(guard_mod, fn_name, None)
-            if callable(fn):
-                return str(fn(claims))
-    except Exception:
-        pass
-
-    # Fallback JWT HS256 firmado con el secreto de configuración si el helper no se expone
-    import base64
-    import hashlib
-    import hmac
-    import json
-
-    secret = os.getenv("JWT_SECRET_KEY", "dev-secret-change-me").encode("utf-8")
-    header = base64.urlsafe_b64encode(
-        json.dumps({"alg": "HS256", "typ": "JWT"}).encode("utf-8")
-    ).rstrip(b"=")
-    payload = base64.urlsafe_b64encode(
-        json.dumps({**claims, "iat": int(time.time()), "exp": int(time.time()) + 86400}).encode("utf-8")
-    ).rstrip(b"=")
-    sig = base64.urlsafe_b64encode(
-        hmac.new(secret, header + b"." + payload, hashlib.sha256).digest()
-    ).rstrip(b"=")
-    return f"{header.decode()}.{payload.decode()}.{sig.decode()}"
-
-app.include_router(
-    build_social_auth_router(
-        social_auth_service=SOCIAL_AUTH_SERVICE,
-        token_issuer=_issue_social_access_token,
-    )
-)
-
-def _build_redis_client() -> Any | None:
-    redis_url = (
-        os.getenv("REDIS_URL", "").strip()
-        or str(getattr(SESSION_STORE.settings, "redis_url", "") or "").strip()
-    )
-    if not redis_url:
-        return None
-    try:
-        import redis as _redis_lib
-
-        client = _redis_lib.Redis.from_url(redis_url, decode_responses=True, socket_connect_timeout=2)
-        client.ping()
-        return client
-    except Exception:
-        return None
-
-
-_REDIS_CLIENT = _build_redis_client()
-SETTINGS_STORE = SettingsStore(dsn=SESSION_STORE.pg_dsn)
-SOCIAL_AUTH_SERVICE = SocialAuthService(
-    settings_store=SETTINGS_STORE,
-    dsn=SESSION_STORE.pg_dsn,
-    redis_client=_REDIS_CLIENT,
-)
-MENUS_SERVICE = MenusService(
-    settings_store=SETTINGS_STORE,
-    social_auth_service=SOCIAL_AUTH_SERVICE,
-    dsn=SESSION_STORE.pg_dsn,
-)
-
 app.include_router(
     build_social_auth_router(
         social_auth_service=SOCIAL_AUTH_SERVICE,
         token_issuer=issue_social_access_token,
     )
 )
-
+app.include_router(
+    build_menus_router(
+        menus_service=MENUS_SERVICE,
+        concede_handler=_handle_duel_concede,
+    )
+)
 app.include_router(
     build_duels_router(
         session_store=SESSION_STORE,
@@ -976,4 +825,7 @@ app.include_router(
         evaluate_plugin_victory=evaluate_plugin_victory,
         step_plugin_turn=step_plugin_turn,
     )
+)
+app.include_router(
+    build_narrative_router(narrative_service=NARRATIVE_SERVICE)
 )

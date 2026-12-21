@@ -6,10 +6,11 @@ import hmac
 import json
 import os
 import time
-from typing import Any
+from typing import Any, Callable
 
 from card_tcg_ia.auth.social_service import SocialAuthService
 from card_tcg_ia.menus.service import MenusService
+from card_tcg_ia.narrative.service import NarrativeService
 from card_tcg_ia.settings.store import SettingsStore
 
 
@@ -31,6 +32,27 @@ def build_redis_client(session_store: Any) -> Any | None:
         )
         client.ping()
         return client
+    except Exception:
+        return None
+
+
+def _build_pg_connection_factory(dsn: str | None) -> Callable[[], Any] | None:
+    """Crea una fábrica de conexiones PostgreSQL compatible con psycopg (v3) o psycopg2."""
+    clean_dsn = (dsn or "").strip()
+    if not clean_dsn:
+        return None
+
+    try:
+        import psycopg  # type: ignore[import-not-found]
+
+        return lambda: psycopg.connect(clean_dsn)
+    except Exception:
+        pass
+
+    try:
+        import psycopg2  # type: ignore[import-not-found]
+
+        return lambda: psycopg2.connect(clean_dsn)
     except Exception:
         return None
 
@@ -81,18 +103,28 @@ def issue_social_access_token(login_data: dict[str, Any]) -> str:
 
 def build_platform_services(
     session_store: Any,
-) -> tuple[Any | None, SettingsStore, SocialAuthService, MenusService]:
+) -> tuple[Any | None, SettingsStore, SocialAuthService, MenusService, NarrativeService]:
     """Construye los servicios de plataforma conectados a PostgreSQL y Redis."""
+    pg_dsn = getattr(session_store, "pg_dsn", None)
     redis_client = build_redis_client(session_store)
-    settings_store = SettingsStore(dsn=session_store.pg_dsn)
+    settings_store = SettingsStore(dsn=pg_dsn)
     social_auth_service = SocialAuthService(
         settings_store=settings_store,
-        dsn=session_store.pg_dsn,
+        dsn=pg_dsn,
         redis_client=redis_client,
     )
     menus_service = MenusService(
         settings_store=settings_store,
         social_auth_service=social_auth_service,
-        dsn=session_store.pg_dsn,
+        dsn=pg_dsn,
     )
-    return redis_client, settings_store, social_auth_service, menus_service
+    narrative_service = NarrativeService(
+        connection_factory=_build_pg_connection_factory(pg_dsn),
+    )
+    return (
+        redis_client,
+        settings_store,
+        social_auth_service,
+        menus_service,
+        narrative_service,
+    )

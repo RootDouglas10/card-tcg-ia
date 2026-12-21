@@ -17,6 +17,10 @@ from card_tcg_ia import __version__
 from card_tcg_ia.ai.assist_context import build_assist_payload
 from card_tcg_ia.ai.narrator import AnimeNarrator, NarrationLine
 from card_tcg_ia.ai.strategist import HeuristicStrategist
+from card_tcg_ia.ai.training_mentor import (
+    RedisTrainingSessionStore,
+    TrainingMentorService,
+)
 from card_tcg_ia.api import social_router, worlds_router
 from card_tcg_ia.api.ai_router import build_ai_router
 from card_tcg_ia.api.ai_security import (
@@ -31,6 +35,7 @@ from card_tcg_ia.api.ai_security import (
 from card_tcg_ia.api.auth_router import router as auth_router
 from card_tcg_ia.api.deck_lab_router import build_deck_lab_router
 from card_tcg_ia.api.draft_router import build_draft_router
+from card_tcg_ia.api.economy_router import build_economy_router
 from card_tcg_ia.api.mcp_secure_router import build_mcp_secure_router
 from card_tcg_ia.api.p2p_exchange_router import build_p2p_exchange_router
 from card_tcg_ia.api.replays_router import build_replays_router
@@ -55,12 +60,15 @@ from card_tcg_ia.api.security_guard import (
 )
 from card_tcg_ia.api.session_store import DuelSessionStore
 from card_tcg_ia.api.tournaments_router import build_tournaments_router
+from card_tcg_ia.api.training_router import build_training_router
 from card_tcg_ia.catalogs.redis_cache import invalidate_tcg_catalog_cache
 from card_tcg_ia.catalogs.sync_pipeline import AutoCatalogSyncPipeline, CatalogSnapshot
 from card_tcg_ia.config import get_settings
 from card_tcg_ia.core.events import EventBus
 from card_tcg_ia.core.models import GameState
 from card_tcg_ia.core.replays import ReplaySnapshotStore, TurnSnapshotRecord
+from card_tcg_ia.economy.currency_service import MultiTCGCurrencyAndPaymentService
+from card_tcg_ia.economy.store_service import VirtualStoreService
 from card_tcg_ia.main import (
     PLUGINS,
     _create_tcg_state,
@@ -75,10 +83,11 @@ from card_tcg_ia.progression.draft_service import DraftAndFormatService
 from card_tcg_ia.progression.postgres_world_repository import PostgresWorldRepository
 from card_tcg_ia.progression.tournaments_service import SwissTournamentAndGuildService
 from card_tcg_ia.social.p2p_exchange import P2PExchangeService
-from card_tcg_ia.api.economy_router import build_economy_router
-from card_tcg_ia.economy.currency_service import MultiTCGCurrencyAndPaymentService
-from card_tcg_ia.economy.store_service import VirtualStoreService
 
+from card_tcg_ia.api.settings_router import build_settings_router
+from card_tcg_ia.api.social_auth_router import build_social_auth_router
+from card_tcg_ia.auth.social_service import SocialAuthService
+from card_tcg_ia.settings.store import SettingsStore
 
 settings = get_settings()
 SESSION_STORE = DuelSessionStore(settings=settings)
@@ -99,10 +108,39 @@ STORE_SERVICE = VirtualStoreService(
     p2p_exchange_service=P2P_EXCHANGE_SERVICE,
     dsn=SESSION_STORE.pg_dsn,
 )
+SETTINGS_STORE = SettingsStore()
+SOCIAL_AUTH_SERVICE = SocialAuthService(settings_store=SETTINGS_STORE)
+
+
+def _build_training_session_store() -> RedisTrainingSessionStore | None:
+    redis_url = (
+        os.getenv("REDIS_URL", "").strip()
+        or str(getattr(SESSION_STORE.settings, "redis_url", "") or "").strip()
+    )
+    if not redis_url:
+        return None
+    try:
+        import redis as _redis_lib
+
+        client = _redis_lib.Redis.from_url(redis_url, decode_responses=True)
+        client.ping()
+        return RedisTrainingSessionStore(client)
+    except Exception:
+        return None
+
+
+TRAINING_MENTOR_SERVICE = TrainingMentorService(
+    quota_tracker=AI_QUOTA_TRACKER,
+    world_repo=WORLD_REPO,
+    session_store=_build_training_session_store(),
+)
 
 
 def _resolve_cors_origins() -> list[str]:
-    env_origins = os.getenv("CORS_ALLOWED_ORIGINS", "").strip()
+    env_origins = (
+        os.getenv("CORS_ALLOWED_ORIGINS", "").strip()
+        or os.getenv("CORS_ALLOW_ORIGINS", "").strip()
+    )
     if env_origins:
         return [o.strip() for o in env_origins.split(",") if o.strip()]
     return [
@@ -176,7 +214,6 @@ def _apply_security_headers(response: JSONResponse | Any, path: str) -> Any:
             "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
         )
     return response
-    
 
 
 def _should_apply_rate_limit(request: Request, client_ip: str) -> bool:
@@ -192,20 +229,12 @@ def _should_apply_rate_limit(request: Request, client_ip: str) -> bool:
         "true",
         "yes",
     }
-    # En Starlette TestClient el host virtual es 'testclient'; solo aplicamos límite ahí
-    # si la prueba de seguridad lo solicita explícitamente, evitando falsos 429 en pytest.
     if client_ip == "testclient" and not (force_hdr or force_env):
         return False
     return True
 
 
 def _should_enforce_root_jsonrpc_mcp_auth(request: Request) -> bool:
-    """
-    Las subrutas nuevas (/api/v1/ai/mcp/tools y /api/v1/ai/mcp/invoke) siempre exigen
-    MCP_BRIDGE_TOKEN vía Depends(verify_mcp_bridge_request).
-    La ruta raíz JSON-RPC (/api/v1/ai/mcp) lo exige siempre en producción/staging,
-    cuando MCP_BRIDGE_TOKEN está configurado en entorno, o cuando se envía un encabezado MCP.
-    """
     app_env = os.getenv("APP_ENV", "development").strip().lower()
     if app_env in {"production", "prod", "staging"}:
         return True
@@ -236,7 +265,6 @@ async def enforce_perimeter_ai_and_mcp_middleware(request: Request, call_next: A
     path = request.url.path
     client_ip = request.client.host if request.client else "unknown"
 
-    # 1) Rate limiting perimetral
     if _should_apply_rate_limit(request, client_ip):
         custom_bucket = request.headers.get("x-rate-limit-bucket") or client_ip
         if path.startswith("/api/v1/auth"):
@@ -263,7 +291,6 @@ async def enforce_perimeter_ai_and_mcp_middleware(request: Request, call_next: A
             )
             return _apply_security_headers(resp, path)
 
-    # 2) Guardia MCP Bridge
     if path.startswith("/api/v1/ai/mcp/"):
         try:
             verify_mcp_bridge_request(
@@ -285,7 +312,6 @@ async def enforce_perimeter_ai_and_mcp_middleware(request: Request, call_next: A
             resp = JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
             return _apply_security_headers(resp, path)
 
-    # 3) Cuota de llamadas por duelo para endpoints de asistencia IA
     elif request.method == "POST" and (
         (path.startswith("/api/v1/ai/") and not path.startswith("/api/v1/ai/mcp"))
         or path.endswith("/ai/assist")
@@ -827,3 +853,47 @@ app.include_router(
 )
 app.include_router(build_tournaments_router(TOURNAMENTS_SERVICE))
 app.include_router(build_economy_router(CURRENCY_SERVICE, STORE_SERVICE))
+app.include_router(build_training_router(TRAINING_MENTOR_SERVICE))
+app.include_router(
+    build_settings_router(
+        settings_store=SETTINGS_STORE,
+        social_auth_service=SOCIAL_AUTH_SERVICE,
+    )
+)
+app.include_router(build_social_auth_router(social_auth_service=SOCIAL_AUTH_SERVICE))
+
+def _handle_account_deleted_cascade(user_id: str) -> None:
+    """Limpia sesiones activas y registros locales asociados al usuario eliminado."""
+    # 1. Cerrar/limpiar sesiones activas del Training Mentor si existen en memoria
+    training_sessions = getattr(TRAINING_MENTOR_SERVICE, "_sessions", None)
+    if isinstance(training_sessions, dict):
+        stale_ids = [
+            sid
+            for sid, rec in list(training_sessions.items())
+            if getattr(rec, "user_id", None) == user_id
+        ]
+        for sid in stale_ids:
+            training_sessions.pop(sid, None)
+
+    # 2. Eliminar cuenta local/sesiones en auth_router si expone store o helper
+    try:
+        from card_tcg_ia.api import auth_router as auth_mod
+
+        for attr_name in ("AUTH_SERVICE", "AUTH_STORE", "_AUTH_STORE"):
+            store = getattr(auth_mod, attr_name, None)
+            if store is None:
+                continue
+            for method_name in ("delete_user", "delete_account", "revoke_user_sessions"):
+                fn = getattr(store, method_name, None)
+                if callable(fn):
+                    fn(user_id)
+    except Exception:
+        pass
+
+app.include_router(
+    build_settings_router(
+        settings_store=SETTINGS_STORE,
+        social_auth_service=SOCIAL_AUTH_SERVICE,
+        on_account_deleted=_handle_account_deleted_cascade,
+    )
+)

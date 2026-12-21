@@ -94,6 +94,7 @@ from card_tcg_ia.api.container import (
     build_platform_services,
     issue_social_access_token,
 )
+from card_tcg_ia.api.routers.duels_router import CreateDuelRequest, build_duels_router
 
 settings = get_settings()
 SESSION_STORE = DuelSessionStore(settings=settings)
@@ -341,9 +342,6 @@ async def enforce_perimeter_ai_and_mcp_middleware(request: Request, call_next: A
     return _apply_security_headers(response, path)
 
 
-class CreateDuelRequest(BaseModel):
-    tcg_id: str = Field(default="duel_monsters", description="magic, duel_monsters o pokemon")
-
 
 class SyncCatalogRequest(BaseModel):
     force_refresh: bool = True
@@ -588,151 +586,6 @@ def health_check() -> dict[str, Any]:
         "supported_tcgs": _supported_tcgs_list(),
         "services": _check_infrastructure(),
     }
-
-
-@app.get("/api/v1/duels")
-def list_duels(
-    limit: int = Query(default=20, ge=1, le=100),
-    tcg_id: str | None = Query(default=None),
-) -> dict[str, Any]:
-    items = SESSION_STORE.list_recent_duels(limit=limit, tcg_id=tcg_id)
-    return {"count": len(items), "duels": items}
-
-
-@app.post("/api/v1/duels")
-def create_duel(payload: CreateDuelRequest) -> dict[str, Any]:
-    tcg_id = payload.tcg_id.strip().lower()
-    plugin_entry = PLUGINS.get(tcg_id)
-    if plugin_entry is None:
-        raise HTTPException(status_code=400, detail=f"TCG '{tcg_id}' no soportado.")
-
-    bus = EventBus()
-    narrator = AnimeNarrator(event_bus=bus)
-    plugin = _instantiate_plugin(plugin_entry)
-    state = _create_tcg_state(tcg_id=tcg_id, plugin=plugin, event_bus=bus)
-    state.game_id = f"{tcg_id}-{uuid.uuid4().hex[:8]}"
-
-    if not narrator.history:
-        narrator.history.append(
-            NarrationLine(
-                event_type="duel_initialized",
-                style="shonen_duel",
-                headline=f"¡DUELO DE {tcg_id.upper()} INICIADO!",
-                body=f"Comienza el turno {state.turn} en fase {state.phase}.",
-                tags=[tcg_id, "setup"],
-            )
-        )
-
-    session = {
-        "tcg_id": tcg_id,
-        "plugin": plugin,
-        "bus": bus,
-        "narrator": narrator,
-        "strategist": HeuristicStrategist(),
-        "state": state,
-    }
-    _ACTIVE_SESSIONS[state.game_id] = session
-    _persist_live_session(session)
-
-    serialized_narration = _serialize_narration(narrator.history)
-    REPLAY_STORE.record_snapshot(
-        game_id=state.game_id,
-        tcg_id=tcg_id,
-        state=state,
-        narration=serialized_narration,
-        step_index=0,
-    )
-
-    return {
-        "game_id": state.game_id,
-        "tcg_id": tcg_id,
-        "turn": state.turn,
-        "phase": state.phase,
-        "active_player_id": state.active_player_id,
-        "state": state.model_dump(),
-        "narration": serialized_narration,
-    }
-
-
-@app.get("/api/v1/duels/{game_id}")
-def get_duel_state(game_id: str) -> dict[str, Any]:
-    session = _get_or_restore_session(game_id)
-    if session is None:
-        raise HTTPException(status_code=404, detail="Partida no encontrada.")
-
-    state = session["state"]
-    plugin = session["plugin"]
-    strategist: HeuristicStrategist = session["strategist"]
-    winner, reason = evaluate_plugin_victory(plugin, state)
-    suggestion = strategist.suggest_move(state, state.active_player_id)
-
-    return {
-        "game_id": game_id,
-        "tcg_id": session["tcg_id"],
-        "winner": winner.player_id if winner else None,
-        "victory_reason": reason,
-        "suggested_move": {
-            "action_type": suggestion.action_type,
-            "card_id": suggestion.card_id,
-            "reason": getattr(suggestion, "reason", ""),
-        },
-        "state": state.model_dump(),
-        "narration": _serialize_narration(session["narrator"].history),
-    }
-
-
-@app.post("/api/v1/duels/{game_id}/step")
-def advance_duel_step(game_id: str) -> dict[str, Any]:
-    session = _get_or_restore_session(game_id)
-    if session is None:
-        raise HTTPException(status_code=404, detail="Partida no encontrada.")
-
-    if not REPLAY_STORE.list_timeline(game_id):
-        REPLAY_STORE.record_snapshot(
-            game_id=game_id,
-            tcg_id=str(session["tcg_id"]),
-            state=session["state"],
-            narration=_serialize_narration(session["narrator"].history),
-            step_index=0,
-        )
-
-    prev_len = len(session["narrator"].history)
-    state = step_plugin_turn(session["plugin"], session["state"], event_bus=session["bus"])
-    session["state"] = state
-
-    if len(session["narrator"].history) == prev_len:
-        session["narrator"].history.append(
-            NarrationLine(
-                event_type="turn_advanced",
-                style="shonen_duel",
-                headline=f"Turno {state.turn} — {state.phase}",
-                body=f"Turno activo para {state.active_player_id}.",
-                tags=[str(session["tcg_id"]), "step"],
-            )
-        )
-
-    winner, reason = evaluate_plugin_victory(session["plugin"], state)
-    winner_id = winner.player_id if winner else None
-    _persist_live_session(session, winner_player_id=winner_id, victory_reason=reason)
-
-    serialized_narration = _serialize_narration(session["narrator"].history)
-    REPLAY_STORE.record_snapshot(
-        game_id=game_id,
-        tcg_id=str(session["tcg_id"]),
-        state=state,
-        narration=serialized_narration,
-    )
-
-    return {
-        "game_id": game_id,
-        "turn": state.turn,
-        "phase": state.phase,
-        "active_player_id": state.active_player_id,
-        "winner": winner_id,
-        "victory_reason": reason,
-        "narration": serialized_narration,
-    }
-
 
 @app.post("/api/v1/catalogs/{tcg_id}/sync")
 def sync_tcg_catalog(
@@ -1106,5 +959,21 @@ app.include_router(
     build_social_auth_router(
         social_auth_service=SOCIAL_AUTH_SERVICE,
         token_issuer=issue_social_access_token,
+    )
+)
+
+app.include_router(
+    build_duels_router(
+        session_store=SESSION_STORE,
+        plugins=PLUGINS,
+        active_sessions=_ACTIVE_SESSIONS,
+        replay_store=REPLAY_STORE,
+        instantiate_plugin=_instantiate_plugin,
+        create_tcg_state=_create_tcg_state,
+        persist_live_session=_persist_live_session,
+        get_or_restore_session=_get_or_restore_session,
+        serialize_narration=_serialize_narration,
+        evaluate_plugin_victory=evaluate_plugin_victory,
+        step_plugin_turn=step_plugin_turn,
     )
 )

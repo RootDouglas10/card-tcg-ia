@@ -22,4 +22,16 @@ services:
       test: ["CMD-SHELL", "wget -qO- http://localhost/ >/dev/null 2>&1 || exit 1"]
       interval: 15s
       timeout: 5s
-      retries: 5
+    volumes:
+      - ./frontend/public/assets/duel_monsters:/usr/share/nginx/html/assets/duel_monsters:ro
+
+  frontend: # o el nombre real de tu servicio en el compose
+    # ... resto de tu configuración ...
+    networks:
+      - default
+      - backend_net
+
+networks:
+  backend_net:
+    external: true
+    name: <RED_DEL_API>

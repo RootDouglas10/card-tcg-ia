@@ -5,15 +5,35 @@ const BASE_URL =
   "http://localhost:8000";
 
 export const AUTH_TOKEN_KEY = "card_tcg_auth_token";
+export const AUTH_REFRESH_KEY = "card_tcg_refresh_token";
 export const AUTH_SESSION_KEY = "card_tcg_auth_session";
 const PENDING_OAUTH_KEY = "card_tcg_pending_oauth";
 
 export type SocialProvider = "google" | "microsoft" | "facebook" | "apple";
 
+export interface UserPublicProfile {
+  user_id: string;
+  alias: string;
+  first_name: string;
+  last_name: string;
+  nationality: string;
+  birth_date: string;
+  email: string;
+  preferred_tcgs: TcgId[];
+  preferred_language: string;
+  timezone: string;
+  email_verified: boolean;
+  created_at: string;
+}
+
 export interface AuthSession {
   userId: string;
+  alias: string;
+  email?: string;
   tcgId: TcgId;
   accessToken: string | null;
+  refreshToken?: string | null;
+  profile?: UserPublicProfile | null;
   provider?: SocialProvider | "local" | string;
 }
 
@@ -26,9 +46,13 @@ export interface LoginPayload {
 
 interface BackendAuthResponse {
   access_token?: string;
+  refresh_token?: string;
   token?: string;
+  expires_in_seconds?: number;
+  user?: UserPublicProfile;
   user_id?: string;
   username?: string;
+  alias?: string;
   email?: string;
   id?: string;
   authorization_url?: string;
@@ -48,11 +72,16 @@ interface PendingOAuthState {
 function saveSession(session: AuthSession, rememberMe: boolean): void {
   const target = rememberMe ? window.localStorage : window.sessionStorage;
   const other = rememberMe ? window.sessionStorage : window.localStorage;
+
   other.removeItem(AUTH_TOKEN_KEY);
+  other.removeItem(AUTH_REFRESH_KEY);
   other.removeItem(AUTH_SESSION_KEY);
 
   if (session.accessToken) {
     target.setItem(AUTH_TOKEN_KEY, session.accessToken);
+  }
+  if (session.refreshToken) {
+    target.setItem(AUTH_REFRESH_KEY, session.refreshToken);
   }
   target.setItem(AUTH_SESSION_KEY, JSON.stringify(session));
 }
@@ -61,6 +90,13 @@ export function getStoredToken(): string | null {
   return (
     window.localStorage.getItem(AUTH_TOKEN_KEY) ||
     window.sessionStorage.getItem(AUTH_TOKEN_KEY)
+  );
+}
+
+export function getStoredRefreshToken(): string | null {
+  return (
+    window.localStorage.getItem(AUTH_REFRESH_KEY) ||
+    window.sessionStorage.getItem(AUTH_REFRESH_KEY)
   );
 }
 
@@ -76,8 +112,14 @@ export function getStoredSession(): AuthSession | null {
   }
 }
 
-function extractUserId(data: BackendAuthResponse, fallback: string): string {
-  return data.user_id || data.username || data.email || data.id || fallback;
+export function clearStoredAuth(): void {
+  window.localStorage.removeItem(AUTH_TOKEN_KEY);
+  window.localStorage.removeItem(AUTH_REFRESH_KEY);
+  window.localStorage.removeItem(AUTH_SESSION_KEY);
+  window.sessionStorage.removeItem(AUTH_TOKEN_KEY);
+  window.sessionStorage.removeItem(AUTH_REFRESH_KEY);
+  window.sessionStorage.removeItem(AUTH_SESSION_KEY);
+  window.sessionStorage.removeItem(PENDING_OAUTH_KEY);
 }
 
 function formatDetail(detail: unknown, fallback: string): string {
@@ -124,12 +166,22 @@ function buildSessionFromResponse(
   data: BackendAuthResponse,
   tcgId: TcgId,
   provider: SocialProvider | "local",
-  fallbackUserId: string
+  fallbackIdentifier: string
 ): AuthSession {
+  const profile = data.user ?? null;
+  const userId =
+    profile?.user_id || data.user_id || data.id || data.username || fallbackIdentifier;
+  const alias =
+    profile?.alias || data.alias || data.username || fallbackIdentifier;
+
   return {
-    userId: extractUserId(data, fallbackUserId),
+    userId,
+    alias,
+    email: profile?.email || data.email,
     tcgId,
     accessToken: data.access_token || data.token || null,
+    refreshToken: data.refresh_token || null,
+    profile,
     provider,
   };
 }
@@ -141,13 +193,8 @@ export const authClient = {
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "application/json" },
       body: JSON.stringify({
-        user_id: cleanId,
-        username: cleanId,
-        email: cleanId,
+        identifier: cleanId,
         password,
-        tcg_id: tcgId,
-        initial_tcg_id: tcgId,
-        remember_me: rememberMe,
       }),
     });
 
@@ -159,6 +206,24 @@ export const authClient = {
     const session = buildSessionFromResponse(data, tcgId, "local", cleanId);
     saveSession(session, rememberMe);
     return session;
+  },
+
+  async getMe(): Promise<UserPublicProfile> {
+    const token = getStoredToken();
+    if (!token) {
+      throw new Error("No hay token activo.");
+    }
+    const res = await fetch(`${BASE_URL}/api/v1/auth/me`, {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+    });
+    if (!res.ok) {
+      throw new Error(await parseError(res, `Sesión expirada (${res.status}).`));
+    }
+    return (await res.json()) as UserPublicProfile;
   },
 
   async requestPasswordReset(_identifier: string): Promise<string> {
@@ -177,35 +242,15 @@ export const authClient = {
 
     const callbackUrl = `${window.location.origin}${window.location.pathname}`;
     const startPostUrl = `${BASE_URL}/api/v1/auth/social/${provider}/start`;
-    const startGetUrl = `${startPostUrl}?initial_tcg_id=${encodeURIComponent(
-      tcgId
-    )}&tcg_id=${encodeURIComponent(tcgId)}&redirect_uri=${encodeURIComponent(callbackUrl)}`;
 
-    // 1) Intento principal POST con initial_tcg_id (requerido por FastAPI 422)
-    let res = await fetch(startPostUrl, {
+    const res = await fetch(startPostUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "application/json" },
       body: JSON.stringify({
         initial_tcg_id: tcgId,
-        tcg_id: tcgId,
         redirect_uri: callbackUrl,
-        remember_me: rememberMe,
       }),
     });
-
-    // 2) Respaldo GET solo si el endpoint rechaza POST con 405
-    if (res.status === 405) {
-      res = await fetch(startGetUrl, {
-        method: "GET",
-        headers: { Accept: "application/json" },
-        redirect: "manual",
-      });
-    }
-
-    if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) {
-      window.location.href = startGetUrl;
-      return null;
-    }
 
     if (!res.ok) {
       throw new Error(
@@ -216,29 +261,26 @@ export const authClient = {
       );
     }
 
-    const contentType = res.headers.get("content-type") || "";
-    if (contentType.includes("application/json")) {
-      const data = (await res.json()) as BackendAuthResponse;
-      const targetUrl =
-        data.authorization_url || data.auth_url || data.redirect_url || data.url;
-      if (targetUrl) {
-        window.location.href = targetUrl;
-        return null;
-      }
-      if (data.access_token || data.token || data.user_id || data.username || data.email) {
-        const session = buildSessionFromResponse(
-          data,
-          tcgId,
-          provider,
-          `${provider}_duelist`
-        );
-        saveSession(session, rememberMe);
-        window.sessionStorage.removeItem(PENDING_OAUTH_KEY);
-        return session;
-      }
+    const data = (await res.json()) as BackendAuthResponse;
+    const targetUrl =
+      data.authorization_url || data.auth_url || data.redirect_url || data.url;
+    if (targetUrl) {
+      window.location.href = targetUrl;
+      return null;
     }
 
-    window.location.href = startGetUrl;
+    if (data.access_token || data.user) {
+      const session = buildSessionFromResponse(
+        data,
+        tcgId,
+        provider,
+        `${provider}_duelist`
+      );
+      saveSession(session, rememberMe);
+      window.sessionStorage.removeItem(PENDING_OAUTH_KEY);
+      return session;
+    }
+
     return null;
   },
 
@@ -246,8 +288,6 @@ export const authClient = {
     const params = new URLSearchParams(window.location.search);
     const token = params.get("access_token") || params.get("token");
     const userId = params.get("user_id") || params.get("username") || params.get("email");
-    const code = params.get("code");
-    const state = params.get("state");
 
     const rawPending = window.sessionStorage.getItem(PENDING_OAUTH_KEY);
     let pending: PendingOAuthState | null = null;
@@ -272,6 +312,7 @@ export const authClient = {
     if (token || userId) {
       const session: AuthSession = {
         userId: userId || `${provider}_duelist`,
+        alias: params.get("alias") || userId || `${provider}_duelist`,
         tcgId,
         accessToken: token,
         provider,
@@ -282,65 +323,41 @@ export const authClient = {
       return session;
     }
 
-    if (code) {
-      const callbackUrl = `${window.location.origin}${window.location.pathname}`;
-      const callbackPostUrl = `${BASE_URL}/api/v1/auth/social/${provider}/callback`;
-      const query = new URLSearchParams({
-        code,
-        ...(state ? { state } : {}),
-        initial_tcg_id: tcgId,
-      }).toString();
-
-      let res = await fetch(callbackPostUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify({
-          code,
-          state,
-          initial_tcg_id: tcgId,
-          tcg_id: tcgId,
-          redirect_uri: callbackUrl,
-        }),
-      });
-
-      if (res.status === 405) {
-        res = await fetch(`${callbackPostUrl}?${query}`, {
-          method: "GET",
-          headers: { Accept: "application/json" },
-        });
-      }
-
-      window.history.replaceState({}, document.title, window.location.pathname);
-      window.sessionStorage.removeItem(PENDING_OAUTH_KEY);
-
-      if (res.ok) {
-        const data = (await res.json()) as BackendAuthResponse;
-        const session = buildSessionFromResponse(
-          data,
-          tcgId,
-          provider,
-          `${provider}_duelist`
-        );
-        saveSession(session, rememberMe);
-        return session;
-      }
-    }
-
     return null;
   },
 
-  logout(): void {
+  async logout(): Promise<void> {
     const token = getStoredToken();
-    if (token) {
-      void fetch(`${BASE_URL}/api/v1/auth/logout`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${token}` },
-      }).catch(() => {});
+    const refreshToken = getStoredRefreshToken();
+
+    try {
+      if (token || refreshToken) {
+        const headers: Record<string, string> = {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        };
+        if (token) {
+          headers.Authorization = `Bearer ${token}`;
+        }
+
+        const res = await fetch(`${BASE_URL}/api/v1/auth/logout`, {
+          method: "POST",
+          headers,
+          body: refreshToken ? JSON.stringify({ refresh_token: refreshToken }) : undefined,
+        });
+
+        // Si el endpoint no espera body JSON y responde 422, reintenta solo con el header Bearer
+        if (res.status === 422 && token) {
+          await fetch(`${BASE_URL}/api/v1/auth/logout`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${token}` },
+          });
+        }
+      }
+    } catch {
+      // Garantiza limpieza local aunque el contenedor API esté reiniciando
+    } finally {
+      clearStoredAuth();
     }
-    window.localStorage.removeItem(AUTH_TOKEN_KEY);
-    window.localStorage.removeItem(AUTH_SESSION_KEY);
-    window.sessionStorage.removeItem(AUTH_TOKEN_KEY);
-    window.sessionStorage.removeItem(AUTH_SESSION_KEY);
-    window.sessionStorage.removeItem(PENDING_OAUTH_KEY);
   },
 };

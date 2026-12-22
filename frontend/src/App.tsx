@@ -1,7 +1,14 @@
 ﻿import { useEffect, useMemo, useState, type CSSProperties } from "react";
 import "./styles/aurora.css";
+import "./styles/duelMonstersHub.css";
 import { TCG_THEMES, type TcgId } from "./theme/tcgThemes";
-import { authClient, getStoredSession, type AuthSession } from "./api/authClient";
+import {
+  authClient,
+  clearStoredAuth,
+  getStoredSession,
+  getStoredToken,
+  type AuthSession,
+} from "./api/authClient";
 import {
   narrativeClient,
   type AvatarCosmetic,
@@ -15,12 +22,18 @@ import { LoginWindow } from "./components/LoginWindow";
 import { WorldTransition } from "./components/WorldTransition";
 import { SwitchTcgModal } from "./components/SwitchTcgModal";
 import { ArenaWindow } from "./components/ArenaWindow";
+import { DuelMonstersHub } from "./components/DuelMonstersHub";
+import {
+  DEFAULT_ARENA_RIVAL,
+  type ArenaRivalInfo,
+} from "./theme/duelMonstersSprites";
 
 type WindowView = "login" | "loading" | "lobby" | "arena";
 
 export default function App() {
   const [view, setView] = useState<WindowView>("login");
-  const [userId, setUserId] = useState("duelist-alpha-01");
+  const [userId, setUserId] = useState("NexusAdmin");
+  const [userAlias, setUserAlias] = useState("NexusAdmin");
   const [tcgId, setTcgId] = useState<TcgId>("duel_monsters");
 
   const [progress, setProgress] = useState<NarrativeProgress | null>(null);
@@ -32,6 +45,7 @@ export default function App() {
   const [showSwitchModal, setShowSwitchModal] = useState(false);
   const [showRosterModal, setShowRosterModal] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [arenaRival, setArenaRival] = useState<ArenaRivalInfo>(DEFAULT_ARENA_RIVAL);
 
   const theme = TCG_THEMES[tcgId];
   const shellStyle = useMemo(
@@ -39,13 +53,13 @@ export default function App() {
     [theme]
   );
 
-  const loadWorldData = async (targetUser: string, targetTcg: TcgId) => {
+  const loadWorldData = async (targetUserId: string, targetTcg: TcgId) => {
     setError(null);
     const [p, av, chars, story] = await Promise.all([
-      narrativeClient.getProgress(targetTcg, targetUser),
-      narrativeClient.getAvatar(targetTcg, targetUser),
-      narrativeClient.getCharacters(targetTcg, targetUser),
-      narrativeClient.getStory(targetTcg, targetUser),
+      narrativeClient.getProgress(targetTcg, targetUserId),
+      narrativeClient.getAvatar(targetTcg, targetUserId),
+      narrativeClient.getCharacters(targetTcg, targetUserId),
+      narrativeClient.getStory(targetTcg, targetUserId),
     ]);
     setProgress(p);
     setAvatar(av.avatar);
@@ -55,20 +69,26 @@ export default function App() {
     const active = chars.characters.find((c) => c.is_active_companion) ?? chars.characters[0];
     setCompanionSpeech(
       active
-        ? `¡Buen duelo! Esos ${p.tomes_display_name} no se ganan solos. ¿Preparamos el mazo o revisamos las misiones?`
+        ? `¡Bienvenido a la Plaza, ${userAlias}! Esos ${p.tomes_display_name} nos esperan en el Portal Gate. ¿Revisamos tu mazo o entramos a la Arena?`
         : `Bienvenido a ${TCG_THEMES[targetTcg].label}.`
     );
   };
 
-  const enterWorldWithAnimation = (nextUser: string, nextTcg: TcgId) => {
-    setUserId(nextUser);
+  const enterWorldWithAnimation = (
+    nextUserId: string,
+    nextTcg: TcgId,
+    nextAlias?: string
+  ) => {
+    const cleanAlias = nextAlias || nextUserId;
+    setUserId(nextUserId);
+    setUserAlias(cleanAlias);
     setTcgId(nextTcg);
     setShowSwitchModal(false);
     setShowRosterModal(false);
     setView("loading");
 
     const minDelay = new Promise((r) => setTimeout(r, 1150));
-    void Promise.all([loadWorldData(nextUser, nextTcg), minDelay])
+    void Promise.all([loadWorldData(nextUserId, nextTcg), minDelay])
       .then(() => setView("lobby"))
       .catch((e) => {
         setError(e instanceof Error ? e.message : "Error cargando el mundo");
@@ -76,18 +96,25 @@ export default function App() {
       });
   };
 
- useEffect(() => {
-    void authClient.resolveOAuthCallbackFromUrl().then((oauthSession) => {
+  useEffect(() => {
+    void (async () => {
+      const oauthSession = await authClient.resolveOAuthCallbackFromUrl();
       if (oauthSession) {
-        enterWorldWithAnimation(oauthSession.userId, oauthSession.tcgId);
+        enterWorldWithAnimation(oauthSession.userId, oauthSession.tcgId, oauthSession.alias);
         return;
       }
+
       const saved = getStoredSession();
-      if (saved) {
-        setUserId(saved.userId);
-        setTcgId(saved.tcgId);
+      const token = getStoredToken();
+      if (saved && token) {
+        try {
+          const me = await authClient.getMe();
+          enterWorldWithAnimation(me.user_id, saved.tcgId, me.alias);
+        } catch {
+          clearStoredAuth();
+        }
       }
-    });
+    })();
   }, []);
 
   useEffect(() => {
@@ -95,17 +122,19 @@ export default function App() {
   }, [theme.label]);
 
   const handleAuthenticated = (session: AuthSession) => {
-    enterWorldWithAnimation(session.userId, session.tcgId);
+    enterWorldWithAnimation(session.userId, session.tcgId, session.alias);
   };
 
-  const handleLogout = () => {
-    authClient.logout();
+  const handleLogout = async () => {
+    await authClient.logout();
     setShowSwitchModal(false);
     setShowRosterModal(false);
     setProgress(null);
     setAvatar(null);
     setCharacters([]);
     setChapters([]);
+    setUserId("NexusAdmin");
+    setUserAlias("NexusAdmin");
     setView("login");
   };
 
@@ -151,26 +180,59 @@ export default function App() {
       <div className="ui-layer">
         {view === "login" && (
           <LoginWindow
-            initialUserId={userId}
+            initialUserId={userAlias}
             selectedTcg={tcgId}
             onSelectTcg={setTcgId}
             onAuthenticated={handleAuthenticated}
           />
         )}
 
-        {view === "loading" && <WorldTransition tcgId={tcgId} userId={userId} />}
+        {view === "loading" && <WorldTransition tcgId={tcgId} userId={userAlias} />}
 
         {view === "arena" && (
           <ArenaWindow
             tcgId={tcgId}
-            userId={userId}
+            userId={userAlias}
+            backendUserId={userId}
             progress={progress}
             companion={activeCompanion}
+            rival={arenaRival}
+            onDuelCompleted={() => void loadWorldData(userId, tcgId)}
             onExitArena={() => setView("lobby")}
           />
         )}
 
-        {view === "lobby" && (
+        view === "lobby" && tcgId === "duel_monsters" && (
+          <DuelMonstersHub
+            userId={userId}
+            userAlias={userAlias}
+            progress={progress}
+            avatar={avatar}
+            catalog={catalog}
+            characters={characters}
+            chapters={chapters}
+            companionSpeech={companionSpeech}
+            onAvatarPatch={handleAvatarPatch}
+            onPokeCompanion={handlePoke}
+            onSelectCompanion={handleSelectCompanion}
+            onClaimMission={handleClaim}
+            onLevelUp={handleLevelUp}
+            onRefreshProgress={() => loadWorldData(userId, tcgId)}
+            onEnterArena={() => {
+              setArenaRival(DEFAULT_ARENA_RIVAL);
+              setView("arena");
+            }}
+            onChallengeRival={(selectedRival) => {
+              setArenaRival(selectedRival);
+              setView("arena");
+            }}
+            onOpenSwitchTcg={() => setShowSwitchModal(true)}
+            onLogout={handleLogout}
+          />
+        )
+
+        {/* Los otros dos mundos conservan temporalmente el contenedor base hasta que diseñemos sus Hubs propios */}
+        {view === "lobby" && tcgId !== "duel_monsters" && (
           <>
             <header className="glass-panel lobby-topbar">
               <div className="lobby-brand">
@@ -181,42 +243,15 @@ export default function App() {
                 <div>
                   <div className="brand-kicker">CARD TCG IA · {theme.label.toUpperCase()}</div>
                   <div className="lobby-user-sub">
-                    {userId} · {progress?.current_rank_name ?? "Duelista"}
+                    {userAlias} · {progress?.current_rank_name ?? "Duelista"}
                   </div>
                 </div>
               </div>
-
-              {progress && (
-                <div className="topbar-stats">
-                  <div className="xp-ring">
-                    <span>NV</span>
-                    <strong>{progress.current_level}</strong>
-                  </div>
-                  <div className="xp-bar-block">
-                    <div className="xp-bar-labels">
-                      <span>
-                        {progress.xp_in_current_level} / {progress.xp_required_for_next_level} XP
-                      </span>
-                      <span style={{ color: theme.accent }}>{Math.round(progress.progress_percent)}%</span>
-                    </div>
-                    <div className="xp-track">
-                      <div className="xp-fill" style={{ width: `${Math.min(100, progress.progress_percent)}%` }} />
-                    </div>
-                  </div>
-                  <div className="tomes-box">
-                    <div>{progress.tomes_display_name}</div>
-                    <div className="tomes-val">
-                      {progress.tomes_balance} / {progress.tomes_required_for_next_level} TOMOS
-                    </div>
-                  </div>
-                </div>
-              )}
-
               <div className="session-actions">
                 <button type="button" className="btn-accent" onClick={() => setShowSwitchModal(true)}>
                   Escoger otro TCG
                 </button>
-                <button type="button" className="btn-ghost" onClick={handleLogout}>
+                <button type="button" className="btn-ghost" onClick={() => void handleLogout()}>
                   Cerrar sesión
                 </button>
               </div>
@@ -238,113 +273,6 @@ export default function App() {
                   />
                 )}
               </div>
-
-              <section className="glass-panel companion-panel">
-                <div className="panel-header">
-                  <div>
-                    <div className="panel-title">
-                      ACOMPAÑANTE ACTIVO: {activeCompanion?.display_name.toUpperCase() ?? "CARGANDO"}
-                    </div>
-                    <div className="panel-subtitle">
-                      {activeCompanion?.title ?? ""} · Carta: {activeCompanion?.signature_card_name ?? "-"}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="companion-stage">
-                  <div className="companion-bubble">"{companionSpeech}"</div>
-                  <div className="companion-portrait-card">
-                    <div className="companion-monogram">
-                      {(activeCompanion?.display_name ?? "IA").slice(0, 2).toUpperCase()}
-                    </div>
-                    <div className="companion-role-tag">{activeCompanion?.narrative_role ?? "Guía"}</div>
-                  </div>
-                </div>
-
-                <div className="affinity-box">
-                  <div className="xp-bar-labels">
-                    <span>AFINIDAD · {activeCompanion?.affinity_points ?? 0} AP</span>
-                    <span style={{ color: theme.accent }}>CONFIANZA</span>
-                  </div>
-                  <div className="xp-track">
-                    <div
-                      className="xp-fill"
-                      style={{ width: `${Math.min(100, ((activeCompanion?.affinity_points ?? 0) % 100) || 18)}%` }}
-                    />
-                  </div>
-                </div>
-
-                <div className="companion-actions">
-                  <button
-                    type="button"
-                    className="btn-primary-cta"
-                    style={{ background: theme.accent }}
-                    onClick={() => void handlePoke()}
-                  >
-                    Interactuar (Poke) [+5 AP]
-                  </button>
-                  <button type="button" className="btn-ghost" onClick={() => setShowRosterModal(true)}>
-                    Cambiar de Compañero
-                  </button>
-                </div>
-              </section>
-
-              <section className="glass-panel campaign-panel">
-                <div className="panel-header">
-                  <div>
-                    <div className="panel-title">CAMPAÑA DE HISTORIA & MISIONES</div>
-                    <div className="panel-subtitle">6 Capítulos · Estado: {progress?.status ?? "IN_PROGRESS"}</div>
-                  </div>
-                </div>
-
-                <div className="chapters-scroll">
-                  {chapters.map((cap) => (
-                    <div key={cap.chapter_number} className={`chapter-card ${cap.unlocked ? "is-open" : "is-locked"}`}>
-                      <div className="chapter-top">
-                        <strong>
-                          Cap. {cap.chapter_number}: {cap.title}
-                        </strong>
-                        <span className="chapter-state">
-                          {cap.completed ? "COMPLETO ✓" : cap.unlocked ? "ACTIVO" : `NV.${cap.min_level}`}
-                        </span>
-                      </div>
-                      <div className="chapter-summary">{cap.summary}</div>
-                      {cap.unlocked &&
-                        cap.missions.map((m) => (
-                          <div key={m.mission_id} className="mission-row">
-                            <span>
-                              {m.title} ({m.current_count}/{m.target_count})
-                            </span>
-                            <button
-                              type="button"
-                              className={m.completed && !m.claimed ? "btn-accent" : "btn-ghost"}
-                              disabled={!m.completed || m.claimed}
-                              onClick={() => void handleClaim(m.mission_id)}
-                            >
-                              {m.claimed ? "Reclamada" : m.completed ? "Reclamar" : "En curso"}
-                            </button>
-                          </div>
-                        ))}
-                    </div>
-                  ))}
-                </div>
-
-                <div className="campaign-footer">
-                  <button
-                    type="button"
-                    className="btn-primary-cta"
-                    style={{ background: theme.accent }}
-                    onClick={() => setView("arena")}
-                  >
-                    INGRESAR A LA ARENA DE DUELO
-                  </button>
-                  {progress?.status === "READY_FOR_RANK_UP" && (
-                    <button type="button" className="btn-accent" onClick={() => void handleLevelUp()}>
-                      Subir de Rango
-                    </button>
-                  )}
-                </div>
-              </section>
             </main>
           </>
         )}
@@ -352,7 +280,7 @@ export default function App() {
         {showSwitchModal && (
           <SwitchTcgModal
             currentTcg={tcgId}
-            onSelectNewTcg={(next) => enterWorldWithAnimation(userId, next)}
+            onSelectNewTcg={(next) => enterWorldWithAnimation(userId, next, userAlias)}
             onClose={() => setShowSwitchModal(false)}
           />
         )}
@@ -361,32 +289,10 @@ export default function App() {
           <div className="modal-backdrop" onClick={() => setShowRosterModal(false)}>
             <div className="glass-panel modal-card" onClick={(e) => e.stopPropagation()}>
               <div className="panel-header">
-                <div className="panel-title">Roster de {theme.label} (6 Personajes)</div>
+                <div className="panel-title">Roster de {theme.label}</div>
                 <button type="button" className="btn-ghost" onClick={() => setShowRosterModal(false)}>
                   ✕
                 </button>
-              </div>
-              <div className="roster-list">
-                {characters.map((ch) => (
-                  <div key={ch.character_id} className={`roster-card ${ch.is_active_companion ? "is-active" : ""}`}>
-                    <div>
-                      <div className="roster-name">
-                        {ch.display_name} <span className="roster-role">· {ch.title}</span>
-                      </div>
-                      <div className="roster-meta">
-                        Afinidad {ch.affinity_points} · Carta: {ch.signature_card_name}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      className={ch.is_active_companion ? "btn-accent" : "btn-ghost"}
-                      disabled={!ch.unlocked}
-                      onClick={() => void handleSelectCompanion(ch.character_id)}
-                    >
-                      {ch.is_active_companion ? "Activo" : ch.unlocked ? "Elegir" : `Nv.${ch.unlock_level}`}
-                    </button>
-                  </div>
-                ))}
               </div>
             </div>
           </div>

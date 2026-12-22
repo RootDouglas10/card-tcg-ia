@@ -1,4 +1,5 @@
 import type { TcgId } from "../theme/tcgThemes";
+import { getStoredToken } from "./authClient";
 
 const BASE_URL =
   (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/+$/, "") ||
@@ -81,11 +82,13 @@ export interface StoryChapter {
 }
 
 async function req<T>(path: string, userId: string, init?: RequestInit): Promise<T> {
+  const token = getStoredToken();
   const res = await fetch(`${BASE_URL}${path}`, {
     ...init,
     headers: {
       "Content-Type": "application/json",
       "X-User-Id": userId,
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(init?.headers || {}),
     },
   });

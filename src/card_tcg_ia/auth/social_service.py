@@ -46,6 +46,22 @@ _PROVIDER_AUTH_BASE_URLS: dict[SocialProvider, str] = {
     "apple": "https://appleid.apple.com/auth/authorize",
 }
 
+# TODO (OAuth futuro): las credenciales de proveedores aún no están configuradas
+# en el entorno; los errores actuales (missing client_id / Invalid App ID) se deben
+# a eso, no a un fallo de rutas ni del frontend (authClient.ts ya está listo).
+#
+# Cuando existan cuentas de desarrollador y credenciales reales:
+# - Google: Google Cloud Console -> OAuth 2.0 Client ID (Web application)
+# - Microsoft: Microsoft Entra ID / Azure Portal -> App registrations
+# - Facebook: Meta for Developers -> App ID (sujeto a revisiones en producción)
+# - Apple: Apple Developer -> Identifiers / Services IDs (Sign in with Apple)
+#
+# Pasos para activar a futuro sin tocar el frontend:
+# 1. Validar client_id antes de redirigir (devolver 503/400 claro si falta).
+# 2. Registrar redirect_uri de callback en cada consola y guardar IDs en .env
+#    (mantener .env fuera de Git y dejar .env.example vacío).
+# 3. Recrear solo el servicio api:
+#    docker compose -f docker-compose.yml -f docker-compose.frontend.yml up -d --force-recreate api
 
 class SocialAuthService:
     """Gestiona login OAuth/OIDC aislado con Redis (state TTL) y PostgreSQL (cuentas)."""
